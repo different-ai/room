@@ -1,0 +1,10 @@
+{
+  "name": "room-preview",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.2" },
+  "scripts": {
+    "plan": "node cli.ts plan",
+    "check": "node --test room.test.ts"
+  }
+}
