@@ -7,6 +7,7 @@ import { Room, Local, Apple } from "./room.ts";
 import { plan } from "./plan.ts";
 import policy from "./room.run.ts";
 import simple from "./simple.ts";
+import { room } from "./policy.ts";
 
 test("only unpinned videos older than 30 days qualify at or above 80%", () => {
   const files = [
@@ -21,6 +22,29 @@ test("only unpinned videos older than 30 days qualify at or above 80%", () => {
     assert.equal(preview.destination, "/Volumes/Studio/Video");
     assert.deepEqual(preview.rows.filter(row => row.action === "Move").map(row => row.name), ["old.mov"]);
   }
+});
+
+test("a custom archive can select whole folders and use a different destination", () => {
+  const build = (at: `${number}%`) => room({
+    Chrome: "10 GB", Agents: "150 GB",
+    Video: {
+      limit: "50 GB",
+      archive: {
+        at, olderThan: "12h", to: "/Volumes/Vault",
+        skip: item => item.kind !== "folder" || item.pinned,
+      },
+    },
+  });
+  assert.throws(() => build("101%"), /archive.at/);
+  assert.throws(() => build("0%"), /archive.at/);
+  const preview = build("60%").preview("30 GB", [
+    { name: "Day 1", kind: "folder", ageDays: 1, pinned: false },
+    { name: "Day 2", kind: "folder", ageDays: 0.5, pinned: false },
+    { name: "Day 3", kind: "folder", ageDays: 1, pinned: true },
+    { name: "edit.mov", kind: "file", ageDays: 1, pinned: false },
+  ]);
+  assert.equal(preview.destination, "/Volumes/Vault");
+  assert.deepEqual(preview.rows.map(row => row.action), ["Move", "Keep", "Keep", "Keep"]);
 });
 
 test("a mounted destination can replace iCloud without changing the source or touching files", t => {

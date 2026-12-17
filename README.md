@@ -22,10 +22,12 @@ The `Video` entry in [room.run.ts](room.run.ts) becomes:
 ```ts
 Video: {
   limit: "50 GB",
-  when: usedPct => usedPct >= 80,
-  move: file => file.ageDays > 30
-             && !file.pinned,
-  to: "/Volumes/Studio/Video",
+  archive: {
+    at: "80%",
+    olderThan: "30d",
+    skip: file => file.pinned,
+    to: "/Volumes/Studio/Video",
+  },
 },
 ```
 
@@ -39,6 +41,13 @@ At 40 GB out of 50 GB, `Intro.mov` qualifies. `Trailer.mp4` is pinned and
 `Edit.mov` is only two days old. Switch the sample usage in [preview.ts](preview.ts)
 to 39 GB and all three stay put. The preview evaluates the TypeScript rule
 against example metadata. It never contacts the destination or moves files.
+
+`at` includes the threshold. `olderThan` excludes anything exactly that age.
+`skip` is TypeScript, so an agent can add exceptions like
+`file => file.pinned || file.name.startsWith("Client-")`. To preview a whole
+folder, pass it as one item with `kind: "folder"`, its name, age and pinned
+status. The preview trusts that metadata and does not inspect the contents.
+Change `to` to point the plan at a different destination.
 
 ## Measure your Mac
 
