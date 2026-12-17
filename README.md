@@ -1,8 +1,7 @@
 # Room
 
-**Storage as code for macOS.** Instead of freeing up 100 GB once, tell Room
-you want to *keep* 100 GB free. Set the target and the rules in TypeScript.
-Room shows what fits, what it could move, and how far short you'd still be.
+**Storage as code for macOS.** Set the target and the rules in TypeScript.
+
 
 ## Quick start
 
