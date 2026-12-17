@@ -4,12 +4,13 @@ type Age = `${number}${"h" | "d"}`;
 type Files = { kind: "files"; roots: readonly string[]; patterns: readonly string[] };
 export type Folders = { kind: "folders" | "worktrees"; root: string; pattern: string };
 type Target = { kind: "target"; name: string; provider: "iCloud" | "folder"; path: string };
-type Archive = { from: Files; after: Age; to: Target };
+export type ArchiveFile = Readonly<{ name: string; ageDays: number; pinned: boolean; kind?: "file" | "folder" }>;
+type Archive = { from: Files; after: Age; to: Target; skip?: (file: ArchiveFile) => boolean };
 type Budget = { from: Folders; limit: Size };
 type Disk = {
   kind: "disk"; name: string; path: string; keepFree: Size;
   archive(name: string, policy: Archive): Declaration<ArchiveRule>;
-  budget(name: string, policy: Budget): Declaration<BudgetRule>;
+  budget(name: string, policy: Budget | { path: string; limit: Size }): Declaration<BudgetRule>;
 };
 type ArchiveRule = Archive & { kind: "archive"; name: string; disk: Disk };
 type BudgetRule = Budget & { kind: "budget"; name: string; disk: Disk };
@@ -43,6 +44,15 @@ function relative(pattern: string) {
   return pattern;
 }
 
+function source(path: string) {
+  const parts = path.split("/");
+  const first = parts.findIndex(p => /[*?[\]{}()]/.test(p));
+  const index = first < 0 ? parts.length - 1 : first;
+  if (!(path.startsWith("~/") || path.startsWith("/")) || parts.includes("..") || index < 1)
+    throw new Error(`Expected an absolute folder or ~/ path: ${path}`);
+  return Local.folders(parts.slice(0,index).join("/") || "/", parts.slice(index).join("/"));
+}
+
 export const Local = {
   Disk(name: string, { path = "~", keepFree }: { path?: string; keepFree: Size }) {
     bytes(keepFree);
@@ -54,7 +64,8 @@ export const Local = {
       },
       budget(name, policy) {
         bytes(policy.limit);
-        return declare<BudgetRule>({ ...policy, kind: "budget", name, disk });
+        const from = "path" in policy ? source(policy.path) : policy.from;
+        return declare<BudgetRule>({ from, limit: policy.limit, kind: "budget", name, disk });
       },
     };
     return declare(disk);

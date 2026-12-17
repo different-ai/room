@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { plan } from "./plan.ts";
-import policy from "./room.run.ts";
+import policy from "./config.ts";
+import studio from "./examples/studio.ts";
 
 const color = (rgb: string, text: string) =>
   process.stdout.isTTY ? `\x1b[1;38;2;${rgb}m${text}\x1b[0m` : text;
@@ -13,7 +14,7 @@ if (mode === "budgets") {
     }
   }
 } else if (!mode || mode === "plan") {
-  const result = policy.preview("40 GB", [
+  const result = studio.preview("40 GB", [
     { name: "Intro.mov", ageDays: 46, pinned: false },
     { name: "Trailer.mp4", ageDays: 34, pinned: true },
     { name: "Edit.mov", ageDays: 2, pinned: false },

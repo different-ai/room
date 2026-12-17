@@ -1,18 +1,49 @@
 #!/usr/bin/env node
 import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { audit, printAudit } from "./audit.ts";
+import { printOverview } from "./overview.ts";
+import { copyPrompt, spacePrompt } from "./prompt.ts";
+import { mode, status, render as describeRun, start, stop } from "./service.ts";
+import { history, pause, pin, preview, restore, run } from "./engine.ts";
+import { bytes, duration } from "./room.ts";
 import { parseArgs, stripVTControlCharacters } from "node:util";
-import policy from "./room.run.ts";
+import policy, { configPath } from "./config.ts";
+import { firstRun, initConfig, setupMessage, setupPrompt } from "./setup.ts";
 import macbook from "./examples/macbook.ts";
 import { plan } from "./plan.ts";
 
 const usage = `Room  /  Storage as code
 
-  node cli.ts plan             Compare this Mac with room.run.ts
+  room                        Live free space and progress
+  room setup [--copy]         Show or copy the one-prompt setup for your agent CLI
+  room init [--keep-free "75 GB"]  Create a personal monitor-only config (default: 100 GB)
+  room tui                    Interactive dashboard in Terminal; snapshot in captured output
+  room prompt [--copy]        Show or copy a prompt to find space and draft new rules
+  room audit                  Check cloud capacity, transfer evidence and rule coverage
+  room config                 Show the active TypeScript config
+  room start                  Monitor at login and every five minutes
+  room start --until-target   Archive eligible Downloads videos to iCloud until target
+  room start --auto           Limited mode: one batch up to 1 GB per 24 hours
+  room make 20GB              Reach 20 GB total free under the active rule
+  room make 20GB --dry-run    Preview without moving files (also supports --json)
+  room status                 Progress and storage budgets
+  room pause 2h / room resume Pause between files or resume on the next check
+  room pin <path>             Exclude a Downloads video; undo with room unpin <path>
+  room history                Show transfer IDs and outcomes
+  room restore last           Restore the latest move or specify its ID; pins the copy
+  room stop                   Disable background checks and login startup
+
+  node cli.ts plan             Compare this Mac with the active config
   node cli.ts plan --macbook   Check video exports and test worktrees
   node cli.ts plan --details   Include matching paths
   node cli.ts plan --json      Print a machine-readable summary
 
-  Preview only. No uploads, removals or changes to quotas.`;
+  room plan --downloads --details    Review a manual batch (up to 3 files, 1 GB)
+  room plan --downloads --all        All eligible files, read-only
+  node cli.ts apply --downloads --id <plan-id>   Move that verified batch and release downloads`;
 
 const color = Boolean(process.stdout.isTTY && !("NO_COLOR" in process.env));
 const ink = (code: string, text: string) => color ? `\x1b[${code}m${text}\x1b[0m` : text;
@@ -51,15 +82,108 @@ function render(result: ReturnType<typeof plan>, details: boolean) {
   return lines.join("\n");
 }
 
+let machine = false;
 try {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { macbook: { type: "boolean" }, json: { type: "boolean" }, details: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: { auto: { type: "boolean" }, "until-target": { type: "boolean" }, "dry-run": { type: "boolean" },
+      all: { type: "boolean" }, downloads: { type: "boolean" }, id: { type: "string" }, macbook: { type: "boolean" },
+      copy: { type: "boolean" }, "keep-free": { type: "string" },
+      json: { type: "boolean" }, details: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
+  machine = !!values.json;
+  const [cmd, arg] = positionals;
+  function expect(n: number, ...allowed: string[]) {
+    if (positionals.length !== n || Object.keys(values).some(k => !allowed.includes(k)))
+      throw new Error("Unexpected arguments. See room --help.");
+  }
   if (values.help) console.log(usage);
-  else {
-    if (positionals.length > 1 || (positionals.length && positionals[0] !== "plan"))
-      throw new Error("Only plan is supported. Try --help.");
+  else if (cmd === "setup") {
+    expect(1,"copy");
+    if (values.copy) {
+      try { copyPrompt(setupPrompt); }
+      catch { throw new Error("Could not copy. Use node cli.ts setup to print the prompt."); }
+      console.log("Copied. Paste this into your agent CLI to get started.");
+    } else console.log(setupMessage);
+  }
+  else if (cmd === "init") {
+    expect(1,"keep-free");
+    console.log(initConfig(values["keep-free"]));
+  }
+  else if (cmd === "prompt") {
+    expect(1,"copy");
+    const space = audit();
+    if (!values.copy) console.log(spacePrompt(space));
+    else {
+      try { copyPrompt(space); }
+      catch { throw new Error("Could not copy. Use room prompt to print the text."); }
+      console.log("Prompt copied. Paste it into your agent to draft new rules.");
+    }
+  }
+  else if (cmd === "tui" && process.stdin.isTTY && process.stdout.isTTY) {
+    expect(1);
+    const arch = process.arch === "arm64" ? "aarch64" : "x64";
+    let bun: string;
+    try { bun = fileURLToPath(import.meta.resolve(`@oven/bun-darwin-${arch}/bin/bun`)); }
+    catch { throw new Error("Install the dashboard with pnpm install in the Room directory."); }
+    const r = spawnSync(bun,
+      [fileURLToPath(new URL("./tui.ts", import.meta.url)), process.execPath], { stdio:"inherit" });
+    if (r.error) throw new Error(`Cannot launch the dashboard: ${r.error.message}`);
+    if (r.signal) throw new Error(`Dashboard stopped (${r.signal})`);
+    process.exitCode = r.status ?? 1;
+  }
+  else if (cmd === "audit" || cmd === "tui") {
+    if (cmd === "audit") expect(1,"json");
+    else expect(1);
+    const result = audit();
+    console.log(machine ? JSON.stringify(result) : cmd === "tui" ? printOverview(result) : printAudit(result));
+  }
+  else if (cmd === "config") {
+    expect(1);
+    process.stdout.write(readFileSync(configPath, "utf8"));
+  }
+  else if (!cmd || cmd === "status") {
+    expect(cmd ? 1 : 0, "json");
+    console.log(status(machine,!cmd));
+    if (!cmd && !machine && firstRun()) console.log(`\n${setupMessage}`);
+  } else if (cmd === "start") {
+    expect(1,"auto","until-target");
+    if (values.auto && values["until-target"]) throw new Error("Choose one mode.");
+    console.log(start(values["until-target"] ? "target" : values.auto ? "daily" : "monitor"));
+  } else if (cmd === "stop") { expect(1); console.log(stop()); }
+  else if (cmd === "pause" || cmd === "resume") {
+    expect(cmd === "pause" ? 2 : 1);
+    console.log(pause(cmd === "pause" ? duration(arg as Parameters<typeof duration>[0]) : 0));
+  } else if (cmd === "pin" || cmd === "unpin") {
+    expect(2);
+    console.log(pin(arg,cmd === "unpin"));
+  } else if (cmd === "restore") {
+    expect(2);
+    console.log(restore(arg));
+  } else if (cmd === "history") {
+    expect(1,"json");
+    const rows = history();
+    console.log(machine ? JSON.stringify(rows) : rows.map(r => `${r.at}  ${r.id}  ${r.event.padEnd(9)}  ${gb(r.bytes)}  ${clean(r.name)}`).join("\n") || "No moves yet.");
+  } else if (cmd === "make" || cmd === "apply") {
+    if (cmd === "apply") {
+      expect(1,"downloads","id","json");
+      if (!values.downloads || !/^[0-9a-f]{20}$/.test(values.id ?? "")) throw new Error("Use apply --downloads --id <plan-id>");
+    } else expect(2,"json","dry-run");
+    const target = cmd === "apply" ? 0 : bytes(arg.toUpperCase().replace(/^([\d.]+)\s*/, "$1 ") as Parameters<typeof bytes>[0]);
+    const result = run(cmd === "apply" ? "target" : mode(), target, { id: values.id, dry: values["dry-run"] });
+    console.log(machine ? JSON.stringify(result) : describeRun(result));
+    if (!["ready","preview"].includes(result.outcome)) process.exitCode = 2;
+  } else if (cmd === "plan" && values.downloads) {
+    expect(1,"downloads","all","details","json");
+    const p = preview(!values.all);
+    if (machine) console.log(JSON.stringify(p));
+    else {
+      if (!values.all || values.details) for (const item of p.items) console.log(`${gb(item.bytes)}  ${clean(item.name)}`);
+      console.log(`${p.count} files · ${gb(p.bytes)} → iCloud Drive/Room/Downloads · ${p.conflicts} conflicts skipped`);
+      if (!values.all && p.count) console.log(`Plan ${p.id}`);
+    }
+  } else if (cmd === "plan") {
+    expect(1,"json","macbook","details");
     const result = plan(values.macbook ? macbook : policy.stack);
     if (values.json) {
       const rows = result.rows.map(row => {
@@ -69,8 +193,10 @@ try {
       });
       console.log(JSON.stringify({ ...result, rows }, null, 2));
     } else console.log(render(result, !!values.details));
-  }
+  } else throw new Error("Unknown command. See room --help.");
 } catch (error) {
-  console.error(`room: ${clean(error instanceof Error ? error.message : String(error))}`);
+  const message = clean(error instanceof Error ? error.message : String(error));
+  if (machine) console.log(JSON.stringify({ outcome: "blocked", note: message }));
+  else console.error(`room: ${message}`);
   process.exitCode = 1;
 }
