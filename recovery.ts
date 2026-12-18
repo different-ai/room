@@ -6,6 +6,7 @@ import { dirname, extname, resolve } from "node:path";
 import { bytes, duration } from "./room.ts";
 import { free, gb, reserved } from "./storage.ts";
 import { quota } from "./quota.ts";
+import { reviewKey, saveReview } from "./review-cache.ts";
 
 type Step = {
   id:string; name:string; after:Parameters<typeof duration>[0];
@@ -26,7 +27,8 @@ async function localPlan():Promise<Recovery> {
   return recovery;
 }
 export async function reviewLocal(args:string[]) {
-  reviewRecovery(await localPlan(),args);
+  const key=reviewKey(true);
+  reviewRecovery(await localPlan(),args,summary=>saveReview(key,{kind:"recovery",data:summary}));
 }
 const clean = (s:string) => s.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,"?");
 
@@ -131,7 +133,7 @@ export async function discover(keepFree:number, patterns:readonly string[], incl
   console.log("Direct files only · older than 30 days · 1 MB minimum · no actions queued.");
 }
 
-export function reviewRecovery(config:Recovery,args=process.argv.slice(2)) {
+export function reviewRecovery(config:Recovery,args=process.argv.slice(2),onMeasured?:(summary:RecoverySummary)=>void) {
   const [option,id,index]=args;
   const step=config.steps.find(s=>s.id===id);
   const detail=option==="--list" || option==="--reveal";
@@ -140,6 +142,7 @@ export function reviewRecovery(config:Recovery,args=process.argv.slice(2)) {
     throw new Error("Use --preview, --json, --list <batch> or --reveal <batch> [rank]. No apply mode.");
   const plan=measure(config);
   const summary=summarize(plan);
+  onMeasured?.(summary);
   if (option==="--json") { console.log(JSON.stringify(summary,null,2)); return; }
   if (detail) {
     const batch=plan.batches.find(b=>b.id===id)!;

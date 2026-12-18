@@ -149,9 +149,9 @@ and exits. Run it in macOS Terminal for keyboard controls and live updates.
 | --- | --- |
 | `1` | Free-space goal, archive status and folder budgets. |
 | `2` | Rule coverage, remaining iCloud capacity and folders that can only be scanned in the foreground. |
-| `3` | Recent transfer events and move IDs, without filenames. |
+| `3` | Recent transfer events and move IDs. The history list omits filenames. |
 | `4` | The active TypeScript config. |
-| `5` | Review the private recovery plan, or [the sample proposal](examples/next.run.ts) if none is configured. Large scans can take a minute. |
+| `5` | Review the last measured recovery plan, or [the sample proposal](examples/next.run.ts) if none is configured. |
 
 The grid shows progress toward your free-space target, including job reservations.
 Green squares are free space, amber arrows show what the rule could free, and
@@ -171,11 +171,17 @@ video changes and refreshes in the background. It checks the archive every
 five minutes. It can reuse a background folder measurement for up to 15
 minutes while the next scan runs. Background size checks get 45 seconds per
 folder and two minutes total. A timed-out folder shows its last measurement
-with a `Last:` label, or `Timed out` if none exists. Press `r` for a fresh scan. The Review
-scan runs only when first opened or refreshed. Exiting the view leaves the
-LaunchAgent running. The bottom of Overview keeps the transfer route visible
-as you scroll. During a transfer it shows the filename, size, stage, verified
-bytes and measured change in free space. The wave travels from Downloads to
+with a `Last:` label, or `Timed out` if none exists. Press `r` for a fresh scan.
+
+Review opens with the last scan and its timestamp. If it's missing or over
+five minutes old, Room refreshes in the background while you use the dashboard.
+The first private scan shows folder readings until estimates arrive. A full
+scan can take a minute. `room recovery` also saves a display summary without
+candidate paths. Room never uses that summary to choose files to move.
+
+The transfer strip stays visible across all five tabs as you scroll. During
+a transfer it shows the filename, size, stage, verified bytes and measured
+change in free space. The wave travels from the source to
 the destination folder in iCloud; it shows direction, not upload percentage.
 Only verified, evicted files advance the count. When idle, the interactive
 view labels the last completed file and time. The dashboard snapshot omits filenames. Set

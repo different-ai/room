@@ -61,6 +61,38 @@ test("first setup plans against existing folders without enabling transfers or r
   assert.equal(existsSync(local), false);
 });
 
+test("Review reopens a summary without loading the plan and rejects changed or broken data", t=>{
+  const home=mkdtempSync(join(tmpdir(),"room-review-"));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  mkdirSync(join(home,"examples"));
+  for (const name of ["review-cache.ts","room.ts","storage.ts","recovery.ts","recovery.py"])
+    copyFileSync(join(import.meta.dirname,name),join(home,name));
+  writeFileSync(join(home,"recovery.local.ts"),`throw new Error("must not evaluate the proposal")`);
+  writeFileSync(join(home,"examples/next.run.ts"),"");
+  execFileSync(process.execPath,["--input-type=module","-e",`
+    import assert from "node:assert/strict";
+    import {writeFileSync,readFileSync} from "node:fs";
+    import {file} from "./storage.ts";
+    import {reviewKey,saveReview,savedReview} from "./review-cache.ts";
+    const key=reviewKey(true);
+    const batch={id:"videos",name:"Movies",action:"Archive manually",review:"Check",count:2,potential:5e9};
+    const data={at:Date.now()-600000,available:1e9,projected:6e9,target:10e9,upload:5e9,batches:[batch]};
+    const path=file("display-review.json");
+    saveReview(key,{kind:"recovery",data});
+    assert.deepEqual(savedReview(true).data,data);
+    assert.equal(savedReview(false),undefined);
+    batch.selected=[{path:"private.mov"}];
+    saveReview(key,{kind:"recovery",data});
+    assert(!readFileSync(path,"utf8").includes("private.mov"));
+    writeFileSync("examples/next.run.ts","// new selection");
+    assert.equal(savedReview(true),undefined);
+    saveReview(key,{kind:"recovery",data:{...data,batches:[]}});
+    assert.equal(savedReview(true),undefined);
+    writeFileSync(path,JSON.stringify({key:reviewKey(true),kind:"recovery",data:{...data,batches:[null]}}));
+    assert.equal(savedReview(true),undefined);
+  `],{cwd:home,env:{...process.env,HOME:home}});
+});
+
 test("growth uses comparable hourly readings only, and expires history after seven days", () => {
   const h=3600_000;
   const r=(t:number,used:number)=>({source:"builds",measuredAt:t*h,used});
