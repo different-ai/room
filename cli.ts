@@ -21,6 +21,7 @@ const usage = `Room  /  Storage as code
   room setup [--copy]         Show or copy the one-prompt setup for your agent CLI
   room init [--keep-free "75 GB"]  Create a personal monitor-only config (default: 100 GB)
   room tui                    Interactive dashboard in Terminal; snapshot in captured output
+  room timeline [h|d|w|m]     Free space and completed actions over 1h, 24h, 7d or 30d
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
   room audit                  Check cloud capacity, transfer evidence and rule coverage
   room actions [--json]       Preview folder responses and over-budget video queues
@@ -107,6 +108,24 @@ try {
       throw new Error("Unexpected arguments. See room --help.");
   }
   if (values.help) console.log(usage);
+  else if(cmd==="timeline") {
+    expect(arg===undefined?1:2,"json");
+    const {readLedger}=await import("./space-log.ts");
+    const {ranges,period,timelineRows}=await import("./timeline.ts");
+    const {free,reserved}=await import("./storage.ts");
+    const range=(arg??"h") as keyof typeof ranges;
+    if(!Object.hasOwn(ranges,range)) throw new Error("Choose h, d, w or m.");
+    const current={at:Date.now(),free:free()},goal=policy.keepFree+reserved(),ledger=readLedger(current.at);
+    if(machine) console.log(JSON.stringify({goal,...period(ledger,current,range)},null,2));
+    else {
+      const width=Math.max(48,Math.min(116,process.stdout.columns||96));
+      const rgb=(c:string)=>c.match(/[\da-f]{2}/gi)!.map(x=>parseInt(x,16)).join(";");
+      console.log(timelineRows(ledger,current,goal,range,width,32,undefined,false).map(row=>row.map(([s,c,strong,bg])=>{
+        if(!color || (!s.trim() && !bg)) return s;
+        return ink(`${strong?"1;":""}38;2;${rgb(c)}${bg?";48;2;"+rgb(bg):""}`,s);
+      }).join("")).join("\n"));
+    }
+  }
   else if (cmd==="maintenance") {
     expect(1,"json");
     const {maintain}=await import("./maintenance.ts");

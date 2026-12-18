@@ -17,6 +17,8 @@ import { reviewKey, savedReview, saveReview } from "./review-cache.ts";
 import { amber, blue, cells, clean, clip, fmt, ink, line, liveOverview, mint, moving, muted,
   overviewPanels, p, paper, promptAction, proposalNeeded, quiet, red, ruleRows, spaces, transferRows, transferStage, waveFrames, type Row } from "./overview.ts";
 import { layout, contentWidth, tabs } from "./layout.ts";
+import { readLedger, recordSpace, type Ledger } from "./space-log.ts";
+import { period, ranges, timelineRows, type Range } from "./timeline.ts";
 
 const node = process.argv[2] || "node";
 const scanner = fileURLToPath(new URL("./audit.ts", import.meta.url));
@@ -38,6 +40,31 @@ const dateFormat=new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric",
 const stamp=(at:number)=>dateFormat.format(at);
 let journal: ReturnType<typeof recent> | undefined;
 let last: Event | undefined;
+let range:Range="h", ledger:Ledger|undefined, chart:Row[]|undefined;
+let chartKey="", loggedAt=0;
+let focus:number|undefined;
+let reader:Worker|undefined, reading=false, queued=false;
+function acceptLedger(value:Ledger) {
+  reading=false;
+  ledger=value;
+  chart=undefined;
+  if(!done && tab===5) draw();
+  if(queued) loadTimeline();
+}
+function loadTimeline() {
+  if(done) return;
+  if(reading) {queued=true;return;}
+  queued=false;
+  reading=true;
+  try {
+    if(!reader) {
+      reader=new Worker(new URL("./timeline-worker.ts",import.meta.url).href);
+      reader.onmessage=e=>acceptLedger(e.data);
+      reader.onerror=()=>{reader?.terminate();reader=undefined;acceptLedger(readLedger());};
+    }
+    reader.postMessage("refresh");
+  } catch { acceptLedger(readLedger()); }
+}
 function refreshJournal() {
   const events=history();
   journal=recent(events);
@@ -170,6 +197,16 @@ function draw() {
       }
       rows.push(current);
     }
+  } else if (tab===5 && live) {
+    if(!ledger) row(p("Reading local storage history…",muted));
+    else {
+      const key=[w,height,range,focus,live.free,live.target,live.reserved,Math.floor(Date.now()/10000)].join(":");
+      if (!chart || chartKey!==key) {
+        chart=timelineRows(ledger,{at:Date.now(),free:live.free},live.target+live.reserved,range,w,height,focus);
+        chartKey=key;
+      }
+      rows.push(...chart);
+    }
   } else if (tab === 4 && hasRecovery) {
     title("Recovery estimates",ids().length?"[a] Manage rules":"Review only");
     if (home) split([p(`${fmt(home.free)} free now`,mint,true)],[p(`${fmt(home.target+home.reserved)} goal`,quiet)]);
@@ -252,7 +289,7 @@ function draw() {
   if (errors.status) dock=[rule,[p("Transfer status unavailable · r to retry",amber)]];
   const error = errors.status || errors.archive || errors.folders;
   const review=recovery ?? proposal;
-  const refresh = error || (tab===4 && review ? `Review ${time(review.at)}` :
+  const refresh = error || (tab===5 ? (small?"h d w m":"h Hour   d Day   w Week   m Month") : tab===4 && review ? `Review ${time(review.at)}` :
     loading.has("archive") && !archive ? "Checking archive…" :
     loading.has("folders") ? (folders ? "Refreshing saved budgets…" : "Measuring budgets…") :
     audit ? `Audit ${time(audit.at)}` : "");
@@ -304,11 +341,20 @@ function refresh() {
   try {
     const previous = live?.latest;
     live = inspect(true);
+    const sample=Date.now()-loggedAt>=60_000;
+    if (sample) {
+      loggedAt=Date.now();
+      const available=live.free;
+      setImmediate(()=>{recordSpace(available,loggedAt);loadTimeline();});
+    }
     outcomes=results();receipts=results("cleanup");
     if(!editing) policies=rules();
     if (previous && previous.at !== live.latest?.at && live.latest?.outcome !== "working") refreshScan("archive");
     if (previous?.transfer?.id !== live.latest?.transfer?.id) frame=0;
-    if (!journal || previous?.at!==live.latest?.at) refreshJournal();
+    if (!journal || previous?.at!==live.latest?.at) {
+      refreshJournal();
+      if(!sample) setImmediate(loadTimeline);
+    }
     errors.status="";
   } catch { errors.status="Status unavailable · r retry"; }
   draw();
@@ -365,6 +411,10 @@ for (const folder of [...(policy.downloads ? ["Downloads"] : []), ...policy.rout
 }
 try {
   changes=watch(state,(_,name)=>{
+    if(name?.startsWith("space-") && name.endsWith(".jsonl")) {
+      if(Date.now()-loggedAt>500) setImmediate(loadTimeline);
+      return;
+    }
     if (name==="display-review.json") {
       const updated=savedReview(hasRecovery);
       if (updated?.kind==="recovery") recovery=updated.data;
@@ -390,6 +440,7 @@ try {
 } catch { /* A new installation may not have a state directory yet. */ }
 const fast=setInterval(refresh,1000), slow=setInterval(scan,300000);
 ui.on("destroy",()=>{
+  reader?.terminate();
   changes?.close();clearTimeout(pending);
   for (const watcher of watchers) watcher.close();
   clearTimeout(inventoryTimer);
@@ -433,13 +484,24 @@ ui.keyInput.on("keypress",key=>{
     draw();
     return;
   }
-  if (key.name==="r") { journal=undefined;refresh();scan(true);return; }
+  if(tab===5 && !key.ctrl && !key.meta) {
+    if(Object.hasOwn(ranges,key.name)) {
+      range=key.name as Range;focus=undefined;scroll=0;draw();return;
+    }
+    if(ledger && live && ["p","n","0"].includes(key.name)) {
+      const {slots}=period(ledger,{at:Date.now(),free:live.free},range);
+      const at=focus;
+      focus=key.name==="0"?undefined:key.name==="p"?slots.findLast(s=>at==null || s<at):slots.find(s=>at==null || s>at);
+      scroll=0;draw();return;
+    }
+  }
+  if (key.name==="r") { journal=undefined;refresh();if(tab!==5) scan(true);return; }
   if (key.name==="up" || key.name==="k") scroll--;
   if (key.name==="down" || key.name==="j") scroll++;
   if (key.name==="home") scroll=0;
   if (key.name==="end") scroll=limit;
-  if (key.name==="tab" || key.name==="left" || key.name==="right" || /^[1-5]$/.test(key.name)) {
-    tab=/^[1-5]$/.test(key.name) ? Number(key.name)-1 : (tab+(key.name==="left" || key.shift ? tabs.length-1 : 1))%tabs.length;
+  if (key.name==="tab" || key.name==="left" || key.name==="right" || /^[1-6]$/.test(key.name)) {
+    tab=/^[1-6]$/.test(key.name) ? Number(key.name)-1 : (tab+(key.name==="left" || key.shift ? tabs.length-1 : 1))%tabs.length;
     if (tab===4) loadReview();
     scroll=0;
   }

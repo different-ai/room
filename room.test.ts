@@ -18,6 +18,8 @@ import { cells, liveOverview, overview, overviewPanels, proposalNeeded, transfer
 import { spacePrompt } from "./prompt.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import {validateRules} from "./jobs.ts";
+import { collect, day, hour, type Ledger } from "./space-log.ts";
+import { period, timelineRows } from "./timeline.ts";
 
 test("management rules have fixed scopes, age floors and a whole-queue cloud reserve",()=>{
   assert.throws(()=>validateRules({temp:{mode:"automatic",hours:71}}));
@@ -211,7 +213,7 @@ test("a target check uses only opted-in over-budget folders and restores to the 
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const cwd=join(home,"checkout");
   mkdirSync(cwd);
-  for (const name of ["room.ts","policy.ts","actions.ts","config.ts","engine.ts","storage.ts","plan.ts","quota.ts","jobs.ts","projects.ts"])
+  for (const name of ["room.ts","policy.ts","actions.ts","config.ts","engine.ts","storage.ts","plan.ts","quota.ts","jobs.ts","projects.ts","space-log.ts"])
     copyFileSync(join(import.meta.dirname,name),join(cwd,name));
   // In this isolated checkout the native boundary records calls. No iCloud access.
   writeFileSync(join(cwd,"native.ts"),`export const swiftSource="unused",nativePath=()=>import.meta.dirname+"/fixture";`);
@@ -362,6 +364,48 @@ function goalView(free:number, possible:number|null, reserved=0, target=100e9) {
 }
 
 const plain = (rows:Row[]) => rows.map(r=>r.map(([s])=>s).join("")).join("\n");
+
+test("timeline separates measured change from completed work and preserves both sides of a restore",()=>{
+  const now=Date.UTC(2026,11,17,14), at=now-20*60_000;
+  const receipt=JSON.stringify({kind:"temp",items:2,private:1e9,free:78e9,at});
+  const event=(event:string,t=at)=>JSON.stringify({id:"move",at:new Date(t).toISOString(),event,
+    folder:"ZIPs",name:"sensitive.zip",bytes:4e9});
+  const ledger=collect(["{",JSON.stringify({at:now-31*day,free:8e9}),receipt,receipt,
+    JSON.stringify({at:now+1,free:0}),JSON.stringify({at:now-2*hour,free:68e9}),
+    JSON.stringify({at:at-1,kind:"browser",applied:false,items:1,private:12e9})],
+    ["started","verified","moved","stored","released","released"].map(e=>event(e))
+      .concat(["{",event("restored",now-60_000)]),now);
+  assert.equal(ledger.actions.length,3);
+  assert.doesNotMatch(JSON.stringify(ledger),/sensitive/);
+  const live={at:now,free:70e9};
+  const h=period(ledger,live,"h");
+  assert.equal(h.change,-8e9);
+  assert.equal(period(ledger,live,"d").change,2e9);
+  assert.equal(h.slots.length,2);
+  const selected=period(ledger,live,"h",h.slots[0]);
+  assert.deepEqual(selected.groups.map(g=>g.type),["archive","clean"]);
+  assert.equal(selected.nearest?.free,78e9);
+  assert.equal(period(ledger,live,"h",h.slots[1]).groups[0].type,"restore");
+});
+
+test("a timeline leaves missing readings blank and keeps the cursor on the action at every width",()=>{
+  const now=Date.UTC(2026,11,17,14),live={at:now,free:71e9};
+  const ledger:Ledger={points:[{at:now-hour,free:36e9}],actions:[
+    {type:"clean",source:"Test browser caches",at:now-hour/2,count:151,bytes:20e9}]};
+  assert.equal(period({points:[],actions:[]},live,"h").change,null);
+  for(const width of [48,72,116]) {
+    const all=timelineRows(ledger,live,100e9,"h",width,36);
+    assert.ok(all.every(r=>cells(r)<=width));
+    assert.match(plain(all),/Gaps = no readings/);
+    const dots=plain(all).match(/[\u2801-\u28ff]/gu);
+    assert.equal(dots?.length,2);
+    const focused=timelineRows(ledger,live,100e9,"h",width,36,now-hour/2);
+    assert.ok(focused.every(r=>cells(r)<=width));
+    assert.match(plain(focused),/No reading within 5 min/);
+    assert.equal(plain(all).split("\n").find(r=>r.startsWith("Actions "))!.indexOf("█"),
+      plain(focused).split("\n").find(r=>r.startsWith("Actions "))!.indexOf("▲"));
+  }
+});
 
 test("the manager separates queue estimates, app blockers and automatic overages on one screen",()=>{
   const view={...goalView(80e9,12e9),multiple:true,queues:{ZIPs:{count:4,potential:12e9}},

@@ -3,7 +3,10 @@ import { saveScreen, scanArchive } from "./audit.ts";
 import policy from "./config.ts";
 import { maintain } from "./maintenance.ts";
 import { snapshot } from "./engine.ts";
+import { recordSpace } from "./space-log.ts";
+import { free } from "./storage.ts";
 
+recordSpace(free());
 // A foreground run has the same lock. Never start a competing check.
 if (snapshot()?.outcome==="working") process.exit(0);
 if (process.argv[2]==="--until-target") maintain(policy.keepFree,true);

@@ -1,7 +1,7 @@
 import { StyledText, fg, bg, bold, type TextChunk } from "@opentui/core";
 import { amber, cells, clip, ink, line, muted, p, paper, quiet, red, spaces, type Row } from "./overview.ts";
 
-export const tabs = ["Overview","Rules","Activity","Config","Review"];
+export const tabs = ["Overview","Rules","Activity","Config","Review","Timeline"];
 export const contentWidth = (width:number) => Math.min(width - (width < 80 ? 4 : 8),116);
 
 export function layout(rows:Row[], view:{
@@ -14,11 +14,11 @@ export function layout(rows:Row[], view:{
   const rule = [p("─".repeat(w),line)];
   const header: Row[] = [], nav: Row = [];
   if (height>=32) header.push([]);
-  (w < 58 ? ["Home","Rules","Log","Code","Review"] : tabs).forEach((name,i) => {
-    if (i) nav.push(p(small ? " " : "   "));
-    nav.push(p(` ${i+1} ${name} `,i===tab ? paper : muted,i===tab,i===tab ? amber : undefined));
+  (w<70 ? ["Home","Rules","Log","Code","Plan","Time"] : tabs).forEach((name,i) => {
+    if (i) nav.push(p(w<58?"":w<84?" ":"   "));
+    nav.push(p(w<58?` ${i+1}${name} `:` ${i+1} ${name} `,i===tab ? paper : muted,i===tab,i===tab ? amber : undefined));
   });
-  header.push(small ? nav : pair([p("◢","#fb782d"),p("◤",amber),p(" ROOM",ink,true)],nav),rule);
+  header.push(small || cells(nav)+10>w ? nav : pair([p("◢","#fb782d"),p("◤",amber),p(" ROOM",ink,true)],nav),rule);
   if (height>=22) header.push([]);
   const dock = view.dock ?? [];
   const room = Math.max(1,height-header.length-2-dock.length);
