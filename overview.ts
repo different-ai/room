@@ -13,7 +13,7 @@ export const clip = (s: string,n: number) => s.length<=n ? s : s.slice(0,Math.ma
 export const fmt = (n?: number | null) => n == null ? "—" : n>0 && n<1e8 ? `${Math.ceil(n/1e6)} MB` : `${(n/1e9).toFixed(2).replace(/\.00$/,"")} GB`;
 
 type Overview = Pick<Audit,"free"|"target"|"reserved"|"gap"|"maximum"|"residual"|"bound"|"mode"|"activity"|"progress"> & {
-  budgets: readonly { name:string; used?:number|null; limit?:number|null }[];
+  budgets: readonly { name:string; used?:number|null; limit?:number|null; background?:string; error?:string }[];
   route?: Audit["route"];
   checking?: boolean;
   checkingFolders?: boolean;
@@ -110,11 +110,12 @@ function queueRows(a:Overview,width:number):Row[] {
   const add=(text:string,color=muted)=>rows.push([p(clip(text,width),color)]);
   const b=a.breakdown;
   if (b && !a.progress && a.count===0) {
-    const total=b.recent+b.offline+b.protectedCount+(a.conflicts ?? 0);
+    const total=b.recent+b.offline+b.protectedCount+(b.uncredited ?? 0)+(a.conflicts ?? 0);
     const reasons=[`${total} checked`,b.recent && `${b.recent} too recent`,b.offline && `${b.offline} not local`,
       b.protectedCount && `${b.protectedCount} protected or excluded`].filter(Boolean).join(" · ");
     if (reasons.length<=width) add(reasons);
     else for (const reason of reasons.split(" · ")) add(reason);
+    if (b.uncredited) add(`${b.uncredited} without confirmed private storage`,amber);
     if (b.nextAgeAt && b.nextAgeAt>Date.now()) {
       const date=new Date(b.nextAgeAt).toLocaleDateString(undefined,{month:"short",day:"numeric"});
       add(`Next video reaches the age limit ${date}`);
@@ -252,7 +253,13 @@ export function overviewPanels(a: Overview, width: number, options: ViewOptions 
   if (options.interactive) dock.unshift([p("─".repeat(width),line)]);
   // Reserve the route and the full grid before giving space to folder bars.
   const bodyHeight=height-dock.length-4-Number(height>=22)-Number(height>=32);
-  const top=options.interactive && bodyHeight>=14 ? Math.min(3,a.budgets.length) : 0;
+  const idle=options.interactive && !a.checking && !a.scanFailed && a.activity==="Idle" && a.count===0;
+  if (idle) {
+    pair([p("0 files moving",ink,true),p(" · Queue empty",muted)],
+      [p(options.recovery ? "[5] Recovery plan · not queued" : "No eligible videos",blue)]);
+    if (bodyHeight>=20) add();
+  }
+  const top=options.interactive && bodyHeight>=(idle ? 15 : 14) ? Math.min(3,a.budgets.length) : 0;
   function budgets(start:number,end:number) {
     const subset=a.budgets.slice(start,end);
     const more=end<a.budgets.length;
@@ -261,16 +268,17 @@ export function overviewPanels(a: Overview, width: number, options: ViewOptions 
     if (bodyHeight>=20 && !start) add();
     const label = Math.min(width>=72 ? 25 : 16,Math.max(10,...subset.map(b => b.name.length+2)));
     for (const b of subset) {
+      const stale=(b.background ?? b.error)==="scan timed out";
       const name = clip(clean(b.name),label-1).padEnd(label);
       if (b.used == null || !b.limit) {
-        pair([p(name)],[p(a.checkingFolders ? "Checking…" : "Unavailable",quiet)]);
+        pair([p(name)],[p(stale ? "Timed out" : a.checkingFolders ? "Checking…" : "Unavailable",quiet)]);
         continue;
       }
       const ratio = b.used/b.limit;
       const percent = `${Math.round(100*ratio)}%`;
-      const size = `${fmt(b.used)} / ${fmt(b.limit)}`;
+      const size = `${stale ? "Last: " : ""}${fmt(b.used)} / ${fmt(b.limit)}`;
       const color = ratio>1 ? red : ratio>=.8 ? amber : blue;
-      const length = Math.max(0,width-label-31);
+      const length = Math.max(0,width-label-31-(stale ? 6 : 0));
       const filled = Math.min(length,Math.round(length*ratio));
       const bar = length>=8 ? [p("━".repeat(filled),color),p("─".repeat(length-filled),line)] : [];
       pair([p(name),...bar],[p(size,muted),p(percent.padStart(7),color,true)]);
@@ -298,7 +306,7 @@ export function overviewPanels(a: Overview, width: number, options: ViewOptions 
     if (a.gap && a.mode === "daily" && a.maximum) add(p("Daily limit applies",amber));
   }
   if (options.notice || (!a.checking && proposalNeeded(a))) {
-    if (options.interactive && options.recovery) add(p("[5] Review recovery batches · manual only",blue,true));
+    if (options.interactive && options.recovery && !idle) add(p("[5] Review recovery batches · manual only",blue,true));
     if (options.interactive) add(...promptAction(width,options.notice));
     else add(p("Find more space: room prompt --copy",blue));
   }
@@ -344,10 +352,17 @@ export function ruleRows(a: Overview, audit: Audit | undefined, width:number, no
   for (const b of audit.budgets) {
     pair(b.name,`Monitor · ${b.status}`,b.status==="Within budget" ? blue : amber);
     note(`${fmt(b.used)} / ${fmt(b.limit)}  ${b.source}`);
+    if (b.growth) {
+      const {delta,from,to,increases,intervals}=b.growth;
+      const minutes=Math.max(1,Math.round((to-from)/60000));
+      const span=minutes<60 ? `${minutes}m` : `${(minutes/60).toFixed(1)}h`;
+      note(`${delta<0 ? "−" : "+"}${fmt(Math.abs(delta))} over ${span} · grew in ${increases}/${intervals} intervals`,delta>0 ? amber : muted);
+    }
     if (b.background==="access denied") {
       note(b.used===null ? "macOS blocked access to this folder." :
         "Measured here. macOS blocked the background scan.",b.used===null ? amber : quiet);
     } else if (b.background==="scan unavailable") note("Background scan unavailable.",amber);
+    else if (b.background==="scan timed out") note("Scan timed out · r to measure again",amber);
     rows.push([]);
   }
   return rows;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import policy from "./config.ts";
 import { plan } from "./plan.ts";
+import { recordGrowth } from "./growth.ts";
 import { type Mode, type Snapshot, nextBatch, paused, run, snapshot } from "./engine.ts";
 import { file, free, gb, init, read, reserved, save } from "./storage.ts";
 
@@ -24,24 +25,36 @@ export function mode(active = loaded()): Mode {
   return text.includes("<string>--auto</string>") ? "daily" : "monitor";
 }
 
-function budget(name: string) {
+function budget(name: string, deadline?:number) {
+  if (deadline!==undefined && performance.now()>=deadline) return {name,error:"scan timed out"};
   try {
     const rule = policy.stack.resources.find(r => r.kind === "budget" && r.name === name);
     if (rule?.kind === "budget") {
-      const row = plan({ ...policy.stack, resources:[rule] }).rows[0];
+      const row = plan({ ...policy.stack, resources:[rule] },Date.now(),deadline).rows[0];
       if (row.kind === "budget") return { name, used: row.used, limit: row.limit, over: row.over,
         matched: row.items.length, source: JSON.stringify(rule.from), measuredAt: Date.now() };
     }
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code==="ETIMEDOUT" || String(error).includes("Budget scan timed out"))
+      return {name,error:"scan timed out"};
     if (String(error).includes("Operation not permitted")) return { name, error: "access denied" };
   }
   return { name, error: "scan unavailable" };
 }
-export function check(setting: Mode) {
+export function check(setting: Mode, afterRun?:()=>void) {
   init();
   run(setting, policy.keepFree, { automatic: true });
-  const rows = policy.stack.resources.filter(r => r.kind === "budget").map(r => budget(r.name));
+  afterRun?.();
+  const prior:ReturnType<typeof budget>[]=existsSync(budgets) ? JSON.parse(read(budgets)) : [];
+  const deadline=performance.now()+120_000;
+  const rows = policy.stack.resources.filter(r => r.kind === "budget").map(r => {
+    const result=budget(r.name,Math.min(deadline,performance.now()+45_000));
+    if (result.error!=="scan timed out") return result;
+    const last=prior.find(b=>b.name===r.name && b.source===JSON.stringify(r.from) && b.measuredAt);
+    return last ? {...last,error:result.error} : result;
+  });
   save(budgets, JSON.stringify(rows));
+  recordGrowth([...prior,...rows]);
 }
 export function headroom(available: number, target: number, held: number, possible?: number) {
   const gap = Math.max(0, target + held - available);
@@ -85,7 +98,7 @@ export function inspect(brief: boolean) {
   const rows: ReturnType<typeof budget>[] = existsSync(budgets) ? JSON.parse(read(budgets)) : [];
   const next = setting === "daily" ? nextBatch() : 0;
   if (!brief) for (const row of rows) {
-    if (!row.error) continue;
+    if (!row.error || row.error==="scan timed out") continue;
     const live = budget(row.name);
     if (!live.error) Object.assign(row,live,{ error: undefined, foreground: true });
   }

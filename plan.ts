@@ -33,13 +33,15 @@ function folders(from: Folders) {
   return [...new Set(paths)].sort();
 }
 
-function measure(paths: string[]) {
+function measure(paths: string[], deadline?:number) {
   const rows: { path: string; bytes: number }[] = [];
   for (let index = 0; index < paths.length; index += 128) {
     const batch = paths.slice(index, index + 128);
     if (batch.some(p => /[\r\n]/.test(p))) throw new Error("Unsupported line break in path");
-    const text = execFileSync("du", ["-skx", ...batch], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    const timeout=deadline===undefined ? undefined : Math.ceil(deadline-performance.now());
+    if (timeout!==undefined && timeout<=0) throw new Error("Budget scan timed out");
+    const text = execFileSync("/usr/bin/du", ["-skx", ...batch], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal:"SIGKILL",
     });
     const lines = text.trimEnd().split("\n");
     if (lines.length !== batch.length) throw new Error("Incomplete disk measurement");
@@ -52,7 +54,7 @@ function measure(paths: string[]) {
   return rows;
 }
 
-export function plan(stack: Stack, now = Date.now()) {
+export function plan(stack: Stack, now = Date.now(), deadline?:number) {
   const claimed = new Set<string>();
   const claim = (path: string) => {
     for (const prev of claimed) {
@@ -78,7 +80,7 @@ export function plan(stack: Stack, now = Date.now()) {
     if (r.kind === "budget") {
       const paths = folders(r.from);
       for (const p of paths) { checkDisk(p); claim(p); }
-      const items = measure(paths);
+      const items = measure(paths,deadline);
       const used = items.reduce((sum, item) => sum + item.bytes, 0);
       const limit = bytes(r.limit);
       return { kind: r.kind, name: r.name, disk: r.disk.name, used, limit, over: Math.max(0, used - limit), items };

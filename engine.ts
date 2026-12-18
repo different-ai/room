@@ -71,7 +71,7 @@ function native(action: string, payload: object = {}, fd?: number) {
   return r.stdout;
 }
 export function select(files: Item[], daily: boolean) {
-  const ordered = [...files].filter(x => !x.conflict).sort((a,b) =>
+  const ordered = files.filter(x => !x.conflict && x.allocated>0).sort((a,b) =>
     a.lastUsed - b.lastUsed || b.bytes - a.bytes || a.name.localeCompare(b.name));
   const items: Item[] = [];
   let bytes = 0;
@@ -80,7 +80,7 @@ export function select(files: Item[], daily: boolean) {
     items.push(item);
     bytes += item.bytes;
   }
-  return { items, bytes, count: items.length, conflicts: files.length - ordered.length,
+  return { items, bytes, count: items.length, conflicts: files.filter(x=>x.conflict).length,
     potential: ordered.reduce((sum, f) => sum + Math.min(f.allocated, f.bytes), 0),
     id: hash(JSON.stringify(items)).slice(0, 20) };
 }
@@ -120,7 +120,8 @@ export function inspectQueue() {
       nextAgeAt=Math.min(nextAgeAt ?? Infinity,threshold);
     } else protectedCount++;
   }
-  return { plan:select(candidates,false), conflicts, breakdown:{recent,offline,protectedCount,nextAgeAt} };
+  const uncredited = candidates.filter(f=>!f.conflict && !f.allocated).length;
+  return { plan:select(candidates,false), conflicts, breakdown:{recent,offline,protectedCount,nextAgeAt,uncredited} };
 }
 
 function lines(path: string): string[] {

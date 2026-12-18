@@ -5,9 +5,10 @@ import { bytes } from "./room.ts";
 import { hasLocalConfig, localConfig } from "./config.ts";
 
 export const setupPrompt = `Set up https://github.com/different-ai/room/tree/main on my Mac.
-Follow AGENTS.md. Aim for 100 GB free and tailor the folder budgets
-to this Mac. Show me a read-only plan. Ask before moving files or
-starting a background service.`;
+Follow AGENTS.md. Aim to keep 100 GB free. Find what keeps growing
+and tailor the folder budgets to this Mac. Show me a read-only plan
+with recurring rules, one-time options and any remaining gap.
+Ask before moving files, cleaning up or starting a background service.`;
 
 export const setupMessage = `Paste this into your agent CLI to get started:\n\n${setupPrompt}\n\nCopy: node cli.ts setup --copy`;
 

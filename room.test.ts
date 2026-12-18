@@ -11,7 +11,8 @@ import simple from "./simple.ts";
 import { room, Room as Live } from "./policy.ts";
 import { decide, legacy, select, type Item } from "./engine.ts";
 import { capacity, fitQuota } from "./quota.ts";
-import { project, reviewRecovery, type Recovery } from "./recovery.ts";
+import { discoveryPlan, project, reviewRecovery, type Recovery } from "./recovery.ts";
+import { growth, sample } from "./growth.ts";
 import { activity, type State } from "./audit.ts";
 import { cells, liveOverview, overview, overviewPanels, proposalNeeded, transferStage, type Row } from "./overview.ts";
 import { spacePrompt } from "./prompt.ts";
@@ -58,6 +59,32 @@ test("first setup plans against existing folders without enabling transfers or r
   writeFileSync(service, "existing");
   assert.notEqual(spawnSync(process.execPath, ["cli.ts","init"], opts).status, 0);
   assert.equal(existsSync(local), false);
+});
+
+test("growth uses comparable hourly readings only, and expires history after seven days", () => {
+  const h=3600_000;
+  const r=(t:number,used:number)=>({source:"builds",measuredAt:t*h,used});
+  const history=sample({},[r(1,10),r(1.5,99),r(2,30),{...r(3,100),error:"scan timed out"},r(4,15)],4*h);
+  assert.deepEqual(growth(history,r(5,20)),{from:h,to:5*h,delta:10,intervals:3,increases:2});
+  assert.equal(growth(history,{...r(5,20),source:"other"}),null);
+  assert.equal(growth(history,{...r(5,20),error:"scan timed out"}),null);
+  assert.deepEqual(sample(history,[],173*h),{});
+});
+
+test("discovery preserves narrower rules and shares quota without counting uncredited storage", () => {
+  const config=discoveryPlan({keepFree:100e9,cloudReserve:"10 GB",steps:[
+    {id:"zips",name:"Zips",kind:"file",root:"~/Downloads",pattern:"*.zip",after:"60d",to:"Room/Zip",review:"Check references"},
+  ]},["*.mov","*.mp4"]);
+  const extra=config.steps[1];
+  assert.deepEqual(extra.kind==="file" && extra.omit,["*.mov","*.mp4","*.zip"]);
+  const item=(path:string)=>({path,logical:1e9,private:9e8,parts:[]});
+  const report=project({...config,steps:config.steps.slice(0,2)},{
+    zips:{items:[item("film.zip")],excluded:{}},
+    "discover-downloads":{items:[item("secret.WAV"),item("second.wav")],excluded:{},groups:{".wav":5e9},uncredited:5e9},
+  },1e9,0,12e9,1);
+  assert.equal(report.projected,2.8e9);
+  assert.equal(report.batches[1].noQuota,1);
+  assert.deepEqual(report.batches[1].groups,[{pattern:"*.wav",count:1,potential:9e8,uncredited:5e9}]);
 });
 
 test("review charges whole packages across batches and never spends the iCloud reserve", () => {
@@ -290,11 +317,13 @@ test("the last transfer does not bring back candidates from an earlier audit", (
 
 test("idle auto-archive explains why the queue is empty without counting a conflict twice", () => {
   const idle = { ...goalView(17e9,0), activity:"Idle", progress:null, count:0, conflicts:1,
-    review:1, reviewConflicts:1, breakdown:{ recent:15, offline:5, protectedCount:0, nextAgeAt:Date.now()+86400000 } } as const;
+    review:1, reviewConflicts:1, breakdown:{ recent:15, offline:5, protectedCount:0, uncredited:0, nextAgeAt:Date.now()+86400000 } } as const;
   for (const width of [48,72,116]) {
-    const rows=overview(idle,width,{interactive:true});
+    const rows=overview(idle,width,{interactive:true,recovery:true});
     assert.ok(rows.every(row=>cells(row)<=width));
     const text=plain(rows);
+    assert.match(text,/0 files moving · Queue empty/);
+    assert.match(text,/Recovery plan · not queued/);
     assert.match(text,/21 checked · 15 too recent · 5 not local/);
     assert.match(text,/Next video reaches/);
     assert.match(text,/1 name conflict skipped · review in 3 Activity/);
@@ -333,6 +362,9 @@ test("target mode crosses batch boundaries; conflicts and stale plan IDs are nev
     bytes: 300_000_000, allocated: 300_000_000,
   }));
   const all = select(clips,false);
+  const shared = select([{...clips[0],allocated:0},{...clips[4],allocated:0}],false);
+  assert.equal(shared.count,0);
+  assert.equal(shared.conflicts,1);
   assert.equal(all.potential,1_500_000_000);
   assert.deepEqual(all.items.map(x => x.name), ["5.mov","3.mov","2.mov","1.mov","0.mov"]);
   const limited = select(clips,true);
@@ -442,6 +474,7 @@ test("a budget measures only its own folders and duplicate allocations fail clos
     });
   }
   assert.equal(plan(config(false)).rows[1].items?.length, 1);
+  assert.throws(()=>plan(config(false),Date.now(),performance.now()-1),/Budget scan timed out/);
   assert.throws(() => plan(config(true)), /Overlapping/);
   assert.throws(() => Local.folders(root, "../*"), /bounded/);
 });

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { audit, printAudit } from "./audit.ts";
+import { audit, printAudit, scanArchive } from "./audit.ts";
 import { printOverview } from "./overview.ts";
 import { copyPrompt, spacePrompt } from "./prompt.ts";
 import { mode, status, render as describeRun, start, stop } from "./service.ts";
@@ -23,6 +23,7 @@ const usage = `Room  /  Storage as code
   room tui                    Interactive dashboard in Terminal; snapshot in captured output
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
   room audit                  Check cloud capacity, transfer evidence and rule coverage
+  room discover [--with-review]  Find older file groups outside the current rule (read-only)
   room config                 Show the active TypeScript config
   room recovery               Review private recovery batches and forecast free space
   room recovery --list <batch>        List eligible paths, largest first
@@ -93,6 +94,7 @@ try {
       all: { type: "boolean" }, downloads: { type: "boolean" }, id: { type: "string" }, macbook: { type: "boolean" },
       copy: { type: "boolean" }, "keep-free": { type: "string" },
       list: { type:"string" }, reveal: { type:"string" },
+      "with-review": { type:"boolean" },
       json: { type: "boolean" }, details: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   machine = !!values.json;
@@ -102,6 +104,11 @@ try {
       throw new Error("Unexpected arguments. See room --help.");
   }
   if (values.help) console.log(usage);
+  else if (cmd === "discover") {
+    expect(1,"json","with-review");
+    const {discover}=await import("./recovery.ts");
+    await discover(policy.keepFree,policy.patterns,!!values["with-review"],machine);
+  }
   else if (cmd === "recovery") {
     const { reviewLocal } = await import("./recovery.ts");
     if (values.list !== undefined) {
@@ -129,7 +136,7 @@ try {
   }
   else if (cmd === "prompt") {
     expect(1,"copy");
-    const space = audit();
+    const space = scanArchive();
     if (!values.copy) console.log(spacePrompt(space));
     else {
       try { copyPrompt(space); }

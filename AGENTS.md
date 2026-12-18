@@ -30,6 +30,8 @@ or install a cloud account.
    `over` and `count`. A budget is an alert, not recoverable space. If a scan
    fails, use `node cli.ts audit --json` for per-folder diagnostics and report
    unknowns. Don't escalate permissions or request full disk access.
+   If the target is out of reach, follow **Find more space** below. On first
+   setup, include the findings in the plan; don't activate any archive rule.
 5. **Make the dashboard available.** Use `pnpm install --frozen-lockfile --ignore-scripts`
    in the checkout. If only npm is available, `npx --yes pnpm@10 install --frozen-lockfile --ignore-scripts`
    also works. If offline, keep the working text plan and say what is missing.
@@ -42,15 +44,45 @@ or install a cloud account.
    `node "/absolute/path/to/room/cli.ts" tui` with the real path. For an
    existing service, report its actual mode from `node cli.ts status --json`.
 
+## Find more space
+
+1. Read `node cli.ts audit --json`. Report the measured gap including reservations,
+   live mode, eligible count, quota, conflicts and next age threshold. A forecast
+   is not a transfer. When the queue is empty, look beyond Downloads.
+2. Use `node cli.ts discover --json` for a foreground metadata scan. If a
+   `recovery.local.ts` exists, inspect it and its imports before using
+   `node cli.ts discover --with-review --json` instead. This shares one quota
+   and overlap check across existing batches and new groups. If Python,
+   `lsof` or access is unavailable, report the missing coverage.
+3. Check `budgets[].growth` for net change, duration and how often each
+   folder grew. Trace repeated growth to the narrowest source, including
+   generated test caches, exports, builds and app-managed downloads outside
+   the six discovery folders. Use only local metadata. A single measurement
+   cannot establish a trend. Never count a budget, guest VM space, previous
+   transfers, unknown or shared APFS bytes as recoverable.
+4. Separate recurring rules from one-time opportunities. For each, give the
+   selector, age, trigger, exclusions, destination or owning app, verification,
+   restore procedure and conditional private bytes. Protect pinned, open,
+   recent, linked, conflicting and cloud-only items, whole projects and
+   working copies. Show the live ceiling, separate review forecast and
+   residual gap. Identify which actions need code or approval.
+5. When asked to draft rules, create a fresh `examples/proposed.run.ts` or
+   `examples/proposed-2.run.ts`, etc. Never overwrite a proposal. Preserve the
+   live policy in a separate `Room.run` export. Put manual selections in a
+   named `recovery` object satisfying `Recovery` from `../recovery.ts`. Use
+   `keepFree: policy.keepFree`, `cloudReserve: "10 GB"` and explicit `steps`.
+   Include previous selections once. End with
+   `if (import.meta.main) reviewRecovery(recovery);` and check the draft with
+   `node examples/proposed.run.ts --json` using its actual filename.
+   Unsupported operations stay recommendations. Don't import the draft
+   into either local config or change the service.
+
 ## Boundaries
 
 - Setup ends at the plan. Never start, stop or reconfigure a service, change
   pins, upload, move, restore or delete files as part of setup. Don't commit
   personal rules, scan output, history or paths.
-- For a later request to find more space, use `node cli.ts audit --json`.
-  Draft additional rules separately in `examples/proposed.run.ts` (pick a
-  new name if occupied). Show the estimate and ask before activation.
-  Don't count overlapping folders or APFS shared blocks twice.
+- Show the estimate and ask before activation.
 - Only direct `.mov` / `.mp4` files older than 30 days in `~/Downloads` →
   `iCloud Drive/Room/Downloads` are supported for live archiving. See
   [the archive example](README.md#how-the-rules-work) and confirm the exact
