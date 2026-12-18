@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { history, inspectQueue } from "./engine.ts";
 import { plan } from "./plan.ts";
 import { capacity, fitQuota, quota } from "./quota.ts";
-import policy from "./config.ts";
+import policy, { configPath } from "./config.ts";
 import { inspect } from "./service.ts";
+import { growth, readGrowth } from "./growth.ts";
 import { bytes } from "./room.ts";
-import { gb } from "./storage.ts";
+import { file, gb, hash, init, read, save } from "./storage.ts";
 
 export type State = ReturnType<typeof inspect>;
 export function activity(s: State, eligible?: number | null) {
@@ -62,21 +63,45 @@ export function runProgress(state: State) {
   return run?.outcome === "working" && run.count
     ? { completed:run.completed, total:run.count, transferred:run.transferred, inFlight:!!run.current } : null;
 }
+// Screen data only. Never use a saved scan to choose files for a transfer.
+type Screens = { archive: ReturnType<typeof scanArchive>; folders: ReturnType<typeof scanBudgets> };
+const displayKey = () => hash(configPath+read(configPath)+JSON.stringify(policy.stack));
+export function savedScreen<K extends keyof Screens>(part:K, maxAge=86400_000): {at:number; data:Screens[K]} | undefined {
+  try {
+    const record=JSON.parse(read(file(`display-${part}.json`)));
+    const age=Date.now()-record.at;
+    if (age>=0 && age<maxAge && record.key===displayKey() && record.data) return record;
+  } catch { /* Cold start or incomplete cache. */ }
+}
+export function saveScreen<K extends keyof Screens>(part:K,data:Screens[K]) {
+  try {
+    init();
+    save(file(`display-${part}.json`),JSON.stringify({key:displayKey(),at:Date.now(),data}));
+  } catch { /* A read-only home must still be able to display the live scan. */ }
+}
+
 export function scanBudgets(reuse = false) {
   const state = inspect(true);
+  const history = readGrowth();
   return policy.stack.resources.filter(r => r.kind === "budget").map(r => {
     const source = `${r.from.root}/${r.from.pattern}`;
-    const cached = state.budgets.find(row => row.name === r.name);
+    const selector = JSON.stringify(r.from);
+    const cached = state.budgets.find(row => row.name === r.name && (!row.source || row.source === selector));
     const background = !state.active ? "stopped" : !cached ? "pending" : cached.error ?? "measured";
-    const base = { name:r.name, source, background };
-    const result = (used:number,matched:number) => {
+    const base = { name:r.name, source, background, growth:null };
+    const result = (used:number,matched:number,measuredAt=Date.now(),stale=false) => {
       const limit = bytes(r.limit);
-      return { ...base, used, limit, matched,
+      return { ...base, used, limit, matched, measuredAt,
+        growth:stale ? null : growth(history,{source:selector,used,measuredAt}),
         status: !matched ? "No matches" : used > limit ? "Over budget" : "Within budget" };
     };
     const age = Date.now() - (cached?.measuredAt ?? 0);
-    if (reuse && age >= 0 && age < 300_000 && cached?.source === JSON.stringify(r.from) &&
-        cached.used != null && cached.matched != null) return result(cached.used,cached.matched);
+    // launchd publishes the complete batch after the last directory finishes.
+    // Don't start a competing multi-minute du while its successor is pending.
+    const timedOut=cached?.error==="scan timed out";
+    if (reuse && age >= 0 && (age < (state.active ? 900_000 : 300_000) || timedOut) && cached?.source === JSON.stringify(r.from) &&
+        cached.used != null && cached.matched != null) return result(cached.used,cached.matched,cached.measuredAt,timedOut);
+    if (reuse && timedOut) return {...base,status:"Scan timed out",used:null,limit:null,matched:null};
     try {
       const row = plan({ ...policy.stack, resources: [r] }).rows[0];
       if (row.kind !== "budget") throw new Error("Not a budget");
@@ -117,8 +142,12 @@ export function audit(reuse = false) {
 
 // The dashboard runs these independently so a large folder never delays the archive result.
 if (import.meta.main) {
-  if (process.argv[2] === "folders") console.log(JSON.stringify(scanBudgets(process.argv[3] === "cached")));
-  if (process.argv[2] === "archive") console.log(JSON.stringify(scanArchive()));
+  const part=process.argv[2];
+  if (part==="folders" || part==="archive") {
+    const result=part==="folders" ? scanBudgets(process.argv[3]==="cached") : scanArchive();
+    if (process.argv[4]==="display") saveScreen(part,result);
+    console.log(JSON.stringify(result));
+  }
 }
 
 export type Audit = ReturnType<typeof audit>;

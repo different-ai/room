@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import stat
 import struct
 import subprocess
@@ -21,6 +23,18 @@ LIB = c.CDLL(None, use_errno=True)
 BUFFER = c.create_string_buffer(16384)
 # ATTR_CMN_RETURNED_ATTRS and ATTR_CMNEXT_PRIVATESIZE. Unknown private bytes never count.
 ATTRS = struct.pack('HH5I', 5, 0, 0x80000000, 0, 0, 0, 8)
+
+
+def snapshots():
+    volume = '/System/Volumes/Data'
+    try:
+        if os.stat(volume).st_dev != DEVICE:
+            return None
+        raw = subprocess.check_output(['/usr/sbin/diskutil', 'apfs', 'listSnapshots', volume, '-plist'],
+                                      stderr=subprocess.DEVNULL, timeout=5)
+        return {s['SnapshotUUID'] for s in plistlib.loads(raw)['Snapshots']}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, plistlib.InvalidFileException):
+        return None
 
 
 def local(value):
@@ -85,7 +99,7 @@ def measure(top, cutoff, parts, package=False):
     # A single busy, linked or protected descendant excludes the entire project/profile.
     if str(top) in opened or top.resolve(strict=True) != top:
         raise Skip('active or redirected')
-    physical = logical = 0
+    physical = logical = allocated = 0
     todo = [top]
     selected = set()
     while todo:
@@ -112,7 +126,8 @@ def measure(top, cutoff, parts, package=False):
         logical += s.st_size
         if not metadata:
             physical += private_bytes(path, s)
-    return physical, logical, sorted(selected)
+            allocated += min(s.st_size, s.st_blocks * 512)
+    return physical, logical, sorted(selected), allocated
 
 
 def worktree_profiles(rule):
@@ -144,6 +159,9 @@ def candidates(rule):
         if root.resolve(strict=True) != root: raise Skip('redirected root')
         for p in root.iterdir():
             if p.name.startswith('.') or not fnmatch.fnmatchcase(p.name.lower(),rule['pattern'].lower()): continue
+            if rule.get('discover'):
+                if not re.fullmatch(r'\.[a-z0-9]{1,8}', p.suffix.lower()): continue
+                if any(fnmatch.fnmatchcase(p.name.lower(), pat.lower()) for pat in rule['omit']): continue
             if rule['kind'] == 'package' and not p.is_dir(): continue
             if rule['kind'] == 'file' and not p.is_file(): continue
             yield p
@@ -152,6 +170,8 @@ def candidates(rule):
 def scan(rule, claimed, destinations):
     rejected = {}
     rows = []
+    uncredited = 0
+    groups = {}
     dest = None
     if 'to' in rule:
         dest = CLOUD/rule['to']
@@ -171,11 +191,19 @@ def scan(rule, claimed, destinations):
                     pass
                 else:
                     raise Skip('name conflict')
-            if any(path.is_relative_to(p) or p.is_relative_to(path) for p in claimed):
+            # Direct files cannot contain earlier candidates.
+            if path in claimed or any(p in claimed for p in path.parents) or (
+                    rule['kind'] != 'file' and any(p.is_relative_to(path) for p in claimed)):
                 raise Skip('overlap')
-            private, logical, children = measure(path, cutoff, rule.get('parts', []), rule['kind'] == 'package')
+            private, logical, children, allocated = measure(path, cutoff, rule.get('parts', []), rule['kind'] == 'package')
+            if not private and allocated >= rule['minimum']:
+                uncredited += allocated
+                if rule.get('discover'):
+                    ext = path.suffix.lower()
+                    groups[ext] = groups.get(ext, 0) + allocated
+                raise Skip('no confirmed private bytes')
             if private < rule['minimum']:
-                raise Skip('below minimum or shared')
+                raise Skip('below minimum')
             claimed.add(path)
             if dest is not None:
                 destinations.add(key)
@@ -185,11 +213,12 @@ def scan(rule, claimed, destinations):
         except OSError:
             skip('unreadable or changed')
     rows.sort(key=lambda row: (-row['private'],row['path']))
-    return dict(items=rows,excluded=rejected)
+    return dict(items=rows,excluded=rejected,uncredited=uncredited,groups=groups)
 
 
 if __name__ == '__main__':
     rules = json.load(sys.stdin)
+    before = snapshots()
     opened = opened_paths()
     pins = set(os.listdir(PINS)) if PINS.exists() else set()
     claimed = set()
@@ -200,4 +229,7 @@ if __name__ == '__main__':
             results[rule['id']] = scan(rule, claimed, destinations)
         except (OSError, Skip, subprocess.SubprocessError):
             results[rule['id']] = dict(items=[],excluded={'source unavailable':1},unavailable=True)
-    print(json.dumps(results))
+    after = snapshots()
+    if before != after:
+        sys.exit('APFS snapshots changed during the scan. Run the review again.')
+    print(json.dumps(dict(scans=results, snapshots=None if after is None else len(after))))

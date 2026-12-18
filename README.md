@@ -9,9 +9,10 @@
 
 ```text
 Set up https://github.com/different-ai/room/tree/main on my Mac.
-Follow AGENTS.md. Aim for 100 GB free and tailor the folder budgets
-to this Mac. Show me a read-only plan. Ask before moving files or
-starting a background service.
+Follow AGENTS.md. Aim to keep 100 GB free. Find what keeps growing
+and tailor the folder budgets to this Mac. Show me a read-only plan
+with recurring rules, one-time options and any remaining gap.
+Ask before moving files, cleaning up or starting a background service.
 ```
 
 Change `100 GB` to your target. Your agent follows [the setup guide](AGENTS.md),
@@ -122,9 +123,12 @@ the iCloud result. Budget alerts never authorize cleanup.
 
 Use Tab or left/right to switch views, up/down to scroll, `r` to refresh and
 `q` to quit. The dashboard watches transfer events and checks free space every second.
-It checks the archive and folders at startup and every five minutes. Recent
-background folder readings are reused for up to five minutes. Press `r` for
-a fresh scan. The Review
+The dashboard opens with the last saved measurements, watches Downloads for
+video changes and refreshes in the background. It checks the archive every
+five minutes. It can reuse a background folder measurement for up to 15
+minutes while the next scan runs. Background size checks get 45 seconds per
+folder and two minutes total. A timed-out folder shows its last measurement
+with a `Last:` label, or `Timed out` if none exists. Press `r` for a fresh scan. The Review
 scan runs only when first opened or refreshed. Exiting the view leaves the
 LaunchAgent running. The bottom of Overview keeps the transfer route visible
 as you scroll. During a transfer it shows the filename, size, stage, verified
@@ -138,12 +142,41 @@ For faster inventory and transfers, run `node native.ts` in the checkout once.
 This builds the Swift helper locally. Room falls back to the Swift interpreter
 if the source changes; rerun the build to use the new native binary.
 
+`node native.ts --launcher` builds `.room-build/room` on macOS after the
+dashboard dependencies are installed. This optional launcher reads live disk
+space and the last monitor check before starting the interactive dashboard.
+Folder sizes on the first screen are saved measurements. The launcher delegates
+all other commands to the same CLI. Rebuild it if you move the checkout,
+change Node installations or update the bundled Bun runtime.
+
+### Find new opportunities
+
+`room discover` checks direct files in Downloads, Desktop, Movies, Documents,
+Music and Pictures. It groups older files by extension and excludes patterns
+already covered by the live rule. It checks age (over 30 days), open handles,
+pins, conflicts and private APFS storage (at least 1 MB per file), and leaves
+10 GB free in iCloud. It runs in the foreground and never queues a transfer.
+The groups are leads for review: metadata can't prove a file has no references.
+
+If you have a trusted `recovery.local.ts`, use `room discover --with-review`
+to scan existing batches first and find additional groups under the same
+quota. Existing file patterns keep their stricter exclusions. Use `--json`
+for all groups. Don't add separate forecasts together. Uncredited sizes are
+allocations with no confirmed private bytes. A snapshot can retain blocks
+even if a local copy is removed. If snapshots change during a scan, retry it.
+
+The background service keeps up to seven days of hourly budget readings
+locally, keyed by a hash of each folder selector. Tab **2** and
+`room audit --json` show net change and the number of intervals with growth once there
+are comparable readings. A failed scan doesn't count as a measurement.
+Growth helps locate recurring sources; it is not an estimate of savings.
+
 ### Review recovery batches
 
 `room recovery` and tab **5** use a separate, Git-ignored `recovery.local.ts`.
 Export a named `recovery` object of type `Recovery` from `./recovery.ts`, or
 re-export it from a trusted proposal. Like the live config, this is executable
-TypeScript. Only the foreground review loads it. The metadata scanner uses
+TypeScript. Only foreground review and explicit `discover --with-review` load it. The metadata scanner uses
 macOS `/usr/bin/python3` (3.9+) and `lsof`.
 
 `room recovery --json` gives counts, exclusions, private bytes and a forecast
@@ -307,8 +340,10 @@ and substitute its ID. The Downloads rule can narrow the Mac preset.
 It selects up to three eligible `.mov` or `.mp4` files, least recently used
 first, directly in Downloads, at most 1,000,000,000 bytes combined. Creation,
 modification and recorded access must be more than 30 days ago. Hidden,
-Finder-tagged, flagged, linked, pinned and iCloud items are skipped. Open files
-are checked again at transfer. Manual application is separate from automation.
+Finder-tagged, flagged, linked, pinned and iCloud items are skipped. The
+archive queue also skips files with no confirmed private APFS storage.
+Room rechecks private bytes and open handles before transferring. Manual
+application is separate from automation.
 
 Requires Swift, APFS and signed-in iCloud Drive. Room clones each item without
 overwriting into `iCloud Drive/Room/Downloads`, waits for macOS to report

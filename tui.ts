@@ -1,13 +1,15 @@
 import { createCliRenderer, TextRenderable } from "@opentui/core";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { readFileSync, watch, type FSWatcher } from "node:fs";
-import { recent, type Audit, type State } from "./audit.ts";
+import { recent, savedScreen, type Audit, type State } from "./audit.ts";
 import { history, type Event } from "./engine.ts";
 import { copyPrompt } from "./prompt.ts";
 import { inspect } from "./service.ts";
 import { state } from "./storage.ts";
-import { configName, configPath } from "./config.ts";
+import policy, { configName, configPath } from "./config.ts";
 import type { Review } from "./examples/next.run.ts";
 import { hasRecovery, type RecoverySummary } from "./recovery.ts";
 import { amber, blue, cells, clean, clip, fmt, ink, line, liveOverview, mint, moving, muted,
@@ -17,13 +19,14 @@ import { layout, contentWidth, tabs } from "./layout.ts";
 const node = process.argv[2] || "node";
 const scanner = fileURLToPath(new URL("./audit.ts", import.meta.url));
 const ui = await createCliRenderer({ backgroundColor: paper, screenMode: "alternate-screen", useMouse: false,
-  consoleMode: "disabled", exitOnCtrlC: true, maxFps: 15 });
+  consoleMode: "disabled", exitOnCtrlC: true, maxFps: 60 });
 const panel = new TextRenderable(ui, { width:"100%", height:"100%", wrapMode:"none", selectable:false });
 ui.root.add(panel);
 const time = (s: number|string) => new Date(s).toTimeString().slice(0,8);
 const reduceMotion = process.env.ROOM_REDUCE_MOTION === "1";
 let pulse: ReturnType<typeof setInterval> | undefined, frame = 0;
-let live: State | undefined, archive: Omit<Audit,"budgets"> | undefined, folders: Audit["budgets"] | undefined;
+const priorFolders=savedScreen("folders");
+let live: State | undefined, archive=savedScreen("archive",900_000)?.data, folders=priorFolders?.data;
 let proposal: Review | undefined;
 let recovery: RecoverySummary | undefined;
 let journal: ReturnType<typeof recent> | undefined;
@@ -142,14 +145,16 @@ function draw() {
         split([p(clip(clean(label),w-value.length-1))],[p(value,b.unavailable ? amber : blue)]);
       }
       rows.push(rule);
-      row(p("List files: room recovery --list desktop",blue));
-      row(p("Use a batch ID from the first column.",muted));
+      if (a.batches.length) row(p(`List files: room recovery --list ${clean(a.batches[0].id)}`,blue));
+      row(p("Find more: room discover --with-review",blue));
+      row(p(`APFS snapshots: ${a.snapshots ?? "unknown"}`,muted));
       if (a.cloud===null) row(p("iCloud quota unknown · uploads excluded",amber));
       for (const b of a.batches) {
         blank();
         title(clean(b.id), b.action);
         if (b.destination) row(p(clip(clean(b.destination),w),blue));
         if (b.noQuota) row(p(`${b.noQuota} excluded by iCloud quota`,amber));
+        if (b.uncredited) row(p(clip(`${fmt(b.uncredited)} excluded · no confirmed private bytes`,w),amber));
         let text="";
         for (const word of clean(b.review).split(" ")) {
           if (text && text.length+word.length+1>w) { row(p(text,muted)); text=""; }
@@ -191,7 +196,8 @@ function draw() {
   const error = errors.status || errors.archive || errors.folders;
   const review=recovery ?? proposal;
   const refresh = error || (tab===4 && review ? `Review ${time(review.at)}` :
-    loading.has("archive") ? "Checking archive…" : loading.has("folders") ? "Scanning folders…" :
+    loading.has("archive") && !archive ? "Checking archive…" :
+    loading.has("folders") ? (folders ? "Refreshing saved budgets…" : "Measuring budgets…") :
     audit ? `Audit ${time(audit.at)}` : "");
   const page = layout(rows,{width,height,tab,scroll,refresh,error:!!error,dock});
   limit=page.limit;
@@ -239,7 +245,7 @@ function refreshScan(part: "archive" | "folders", force = false) {
   if (done || loading.has(part)) return;
   loading.add(part);
   const timeout = part === "folders" ? 240_000 : 90_000;
-  const child=execFile(node,[scanner,part,force ? "fresh" : "cached"],{timeout},(err,out)=>{
+  const child=execFile(node,[scanner,part,force ? "fresh" : "cached","display"],{timeout},(err,out)=>{
     children.delete(child);
     if (done) return;
     try {
@@ -260,22 +266,44 @@ function scan(force = false) {
   try { config=readFileSync(configPath,"utf8"); }
   catch { config="Config unavailable"; }
   refreshScan("archive");
-  refreshScan("folders",force);
+  if (force || !priorFolders || Date.now()-priorFolders.at>=300_000) refreshScan("folders",force);
   draw();
 }
 // Watch the directory: progress.json is replaced by an atomic rename on every transition.
 let changes: FSWatcher | undefined, pending: ReturnType<typeof setTimeout> | undefined;
+let downloads: FSWatcher | undefined, inventoryTimer: ReturnType<typeof setTimeout> | undefined;
+function queueInventory() {
+  clearTimeout(inventoryTimer);
+  inventoryTimer=setTimeout(()=>{
+    if (loading.has("archive")) queueInventory();
+    else if (!live?.latest?.transfer) refreshScan("archive");
+  },150);
+}
+if (policy.downloads) {
+  try {
+    downloads=watch(join(homedir(),"Downloads"),(_,name)=>{
+      if (!name || /\.(mov|mp4)$/i.test(name)) queueInventory();
+    });
+    downloads.on("error",()=>downloads?.close());
+  } catch { /* Scheduled refreshes cover folders unavailable to the watcher. */ }
+}
 try {
   changes=watch(state,(_,name)=>{
+    if (name==="display-archive.json") {
+      archive=savedScreen("archive")?.data ?? archive;
+      draw();
+      return;
+    }
     if (name && !["progress.json","budgets.json","paused-until","events.jsonl"].includes(name)) return;
     if (!name || name==="events.jsonl") journal=undefined;
-    if (!pending) pending=setTimeout(()=>{pending=undefined;refresh();},32);
+    if (!pending) pending=setTimeout(()=>{pending=undefined;refresh();},4);
   });
   changes.on("error",()=>changes?.close());
 } catch { /* A new installation may not have a state directory yet. */ }
 const fast=setInterval(refresh,1000), slow=setInterval(scan,300000);
 ui.on("destroy",()=>{
   changes?.close();clearTimeout(pending);
+  downloads?.close();clearTimeout(inventoryTimer);
   done=true;clearInterval(fast);clearInterval(slow);clearInterval(pulse);clearTimeout(dismiss);
   for (const child of children) child.kill();
 });

@@ -74,6 +74,22 @@ struct Request: Decodable {
 func pin(_ name: String) -> URL {
     state.appendingPathComponent("pins").appendingPathComponent(hex(SHA256.hash(data: Data(name.utf8))))
 }
+// st_blocks includes extents held by clones or snapshots. Only credit storage
+// APFS confirms is private, using the same attribute as the recovery scanner.
+func privateBytes(_ u: URL, _ s: stat) -> Int64 {
+    var attrs = attrlist()
+    attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+    attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+    attrs.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE)
+    // uint32 length, five returned attribute masks, then the 64-bit private size.
+    var result = [UInt32](repeating: 0, count: 8)
+    let rc = result.withUnsafeMutableBytes { buffer in
+        getattrlist(u.path, &attrs, buffer.baseAddress, buffer.count, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+    }
+    guard rc == 0, result[0] == 32, result[5] == attrs.forkattr else { return 0 }
+    let size = UInt64(result[6]) | (UInt64(result[7]) << 32)
+    return min(s.st_size, s.st_blocks * 512, Int64(clamping: size))
+}
 func entry(_ u: URL) throws -> Item? {
     let s = try info(u)
     let used = max(s.st_birthtimespec.tv_sec, s.st_mtimespec.tv_sec, s.st_atimespec.tv_sec)
@@ -82,7 +98,7 @@ func entry(_ u: URL) throws -> Item? {
           s.st_size > 0, s.st_blocks > 0, used < time(nil) - 30 * 86400,
           !fm.isUbiquitousItem(at: u), !fm.fileExists(atPath: pin(u.lastPathComponent).path),
           (try u.resourceValues(forKeys: [.tagNamesKey])).tagNames?.isEmpty != false else { return nil }
-    return Item(name: u.lastPathComponent, bytes: s.st_size, allocated: s.st_blocks * 512,
+    return Item(name: u.lastPathComponent, bytes: s.st_size, allocated: privateBytes(u, s),
                 lastUsed: used, identity: fingerprint(s),
                 conflict: fm.fileExists(atPath: archive.appendingPathComponent(u.lastPathComponent).path))
 }
@@ -209,7 +225,10 @@ func run() throws {
         try record("restored", id, src, item.bytes, request.hash ?? "")
         return
     }
-    try check(try args == ["move"] && entry(src)?.identity == item.identity, "Source changed or protected")
+    guard args == ["move"], let current = try entry(src), current.identity == item.identity,
+          current.allocated > 0, current.allocated == item.allocated, !current.conflict else {
+        throw Failure(description: "Source changed, protected or no longer private")
+    }
     try directory(room, create: true)
     try directory(archive, create: true)
     try move(src,dst,item.identity,id)
