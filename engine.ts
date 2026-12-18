@@ -10,6 +10,7 @@ import { bytes, duration } from "./room.ts";
 import { plan as measure } from "./plan.ts";
 import { folders, location, type BudgetRoute, type Folder } from "./actions.ts";
 import { rules } from "./jobs.ts";
+import { recordSpace } from "./space-log.ts";
 import { isProject, projectAction, projects, recordProject, stage } from "./projects.ts";
 import { file, free, gb, hash, init, lock, read, reserved, save } from "./storage.ts";
 
@@ -241,6 +242,7 @@ export function restore(key: string) {
       projectAction("restore",row.folder!,{item:row,id:row.id,hash:row.hash});
       recordProject(row,"restored");
     }
+    recordSpace(free());
     return `Restored and pinned ${location(row.folder).from}/${JSON.stringify(name)}. The cloud copy is still available.`;
   });
 }
@@ -280,6 +282,7 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
     Object.assign(out, metrics(target), { at: new Date().toISOString(), outcome, note });
     if (!options.dry && out.pid && (options.automatic || published || outcome === "working")) {
       save(progress, JSON.stringify(out));
+      if (outcome!=="working" || !out.current || !published) recordSpace(out.free);
       published = true;
     }
     return out;

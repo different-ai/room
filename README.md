@@ -211,6 +211,7 @@ and exits. Run it in macOS Terminal for keyboard controls and live updates.
 | `3` | Recent cleanups, transfer events and move IDs. The history list omits filenames. |
 | `4` | The active TypeScript config. |
 | `5` | Review the last measured recovery plan, or [the sample proposal](examples/next.run.ts) if none is configured. |
+| `6` | Timeline: compare free space with completed actions. `h` / `d` / `w` / `m` select 1 hour, 24 hours, 7 days or 30 days. |
 
 The grid shows progress toward your free-space target, including job reservations.
 Green squares are free space, amber arrows show what the rule could free, and
@@ -238,7 +239,7 @@ The first private scan shows folder readings until estimates arrive. A full
 scan can take a minute. `room recovery` also saves a display summary without
 candidate paths. Room never uses that summary to choose files to move.
 
-The transfer strip stays visible across all five tabs as you scroll. During
+The transfer strip stays visible across all six tabs as you scroll. During
 a transfer it shows the filename, size, stage, verified bytes and measured
 change in free space. The wave travels from the source to
 the destination folder in iCloud; it shows direction, not upload percentage.
@@ -256,6 +257,32 @@ space and the last monitor check before starting the interactive dashboard.
 The first frame uses a live free-space reading. The launcher delegates
 all other commands to the same CLI. Rebuild it if you move the checkout,
 change Node installations or update the bundled Bun runtime.
+
+### Read the storage timeline
+
+Press **6** in `room tui`. The mint line shows measured free space. The
+amber line is the current target including reservations. The strip below
+the chart marks completed actions at the same times. Press **p** to step
+back through actions, **n** to step forward and **0** to see all sources.
+The cursor points to the last action in the selected interval and shows
+the nearest reading within five minutes, if there is one.
+
+The headline compares the first reading in view to now. The list groups
+work by source and shows the latest time for each group. Archive sizes are
+verified offloads, cleanup sizes are private bytes removed and restores
+bring files back. Other apps and system caches can change free space at
+the same time. Adding action sizes won't give the net change.
+
+Room records free space at service checks, during recovery and once a
+minute while the dashboard is open. The chart fits the available history
+within the selected range and breaks the line across gaps over 11 minutes.
+The last 30 days of readings come from local `space-YYYY-MM-DD.jsonl` files
+under `~/Library/Application Support/Room`. These omit filenames and paths.
+Earlier completed transfers can appear from the journal even where there
+are no disk readings. Timeline does not affect cleanup or archive decisions.
+
+Use `room timeline` for an hourly snapshot or `room timeline d --json` for
+the last 24 hours of readings and actions. `w` and `m` also work.
 
 ### Find new opportunities
 

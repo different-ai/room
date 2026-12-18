@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { file, free, init, lock, reserved, save } from "./storage.ts";
 import { rules } from "./jobs.ts";
 import { paused } from "./engine.ts";
+import { recordSpace } from "./space-log.ts";
 
 export function maintain(target:number,apply=false) {
   init();
@@ -22,6 +23,7 @@ function execute(target:number,apply:boolean,fd?:number) {
       result=JSON.parse(raw);
     } catch { result={kind,error:"Scan busy or unavailable",at:Date.now()}; }
     if(apply) {
+      if (result.items) recordSpace(result.free,result.at,result);
       save(file(`result-${kind}.json`),JSON.stringify(result));
       if (result.items) save(file(`cleanup-${kind}.json`),JSON.stringify(result));
     }
