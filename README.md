@@ -1,6 +1,8 @@
 # Room
 
-**Storage as code for macOS.** Set the target and the rules in TypeScript.
+**Keep space free on macOS.** Set a target, review what Room can recover,
+and let it run the rules you approve. Room checks free space between items
+and stops at the target. When nothing qualifies, the dashboard shows why.
 
 
 ## Quick start
@@ -138,6 +140,62 @@ The corresponding destination is `iCloud Drive/Room/Desktop` or
 and conflicts, verifies uploads and records the source folder for restore.
 Daily and manual Downloads batches do not include budget routes.
 
+## Automatic cleanup and project archives
+
+The optional, Git-ignored `management.local.json` defines fixed-scope rules.
+Create it beside `room.local.ts` with only the jobs you want to consider.
+This example starts in review mode. Replace the sample Git checkout for test
+profiles or omit `browser`. These rules require macOS Python 3.9+ at
+`/usr/bin/python3`; archives also need Swift, APFS and signed-in iCloud Drive.
+
+```json
+{
+  "temp": {"mode":"review","hours":72,"batch":16},
+  "browser": {"mode":"review","hours":48,"repo":"~/my-repo","batch":8},
+  "whisper": {"mode":"review","hours":720},
+  "diffusion": {"mode":"review","hours":720},
+  "zips": {"mode":"review","hours":720},
+  "ableton": {"mode":"review","hours":720,"batch":1},
+  "cap": {"mode":"review","hours":720,"batch":1}
+}
+```
+
+1. Preview cleanup with `room maintenance --json`. The totals are candidates
+   before model verification. `room audit --json` shows the enabled archive
+   queue by source. A private `room recovery` plan can cover a broader selection.
+2. Open `room tui`, press **a**, select a rule and read its scope. **Enter**
+   then **y** switches between review and automatic. **Esc** cancels.
+   The service reads changes on the next check. `hours` may be increased
+   above the minimums shown. `batch` caps items per check (1–200).
+3. `room start --until-target` enables the login service. An existing target
+   service already reads this file. It checks approved cleanup first, then
+   Downloads videos, over-budget video routes, ZIPs, Ableton and Cap. One
+   long upload can span several scheduled checks. `room pause 2h` pauses
+   between items. Change a rule back to review to disable it.
+
+**Cleanup is permanent.** Activity shows the last nonempty cleanup by rule.
+Room skips open, linked, protected or unverifiable items and rechecks identities
+before removal. Measured free space can also change because of other apps.
+
+| Rule | Exact scope |
+| --- | --- |
+| `temp` | Direct job directories in the macOS user temp folder's `opencode` directory. Require more than 72 hours since the newest nested change or file access. Only empty directories, Finder metadata and `.tmp`, `.cache`, `.log`, `.pyc`, `.o`, `.pcm`, `.tsbuildinfo`, `.profraw` scratch files qualify. Worktrees and unknown contents are skipped. |
+| `browser` | Only `Default/Cache`, `Default/Code Cache`, `optimization_guide_model_store` and `component_crx_cache` in closed, untracked `evals/results/.surfaces/<pid>/*/chrome-profile` test profiles in registered worktrees. |
+| `whisper`, `diffusion` | Only the small, small.en and tiny.en Whisper weights and the two built-in DiffusionBee SD 1.5 weight sets. Check download availability, size and SHA-256 before removal. Re-download in the app when needed. |
+| `zips` | Direct Downloads ZIPs with at least 50 MB private storage → `iCloud Drive/Room/ZIPs`. |
+| `ableton`, `cap` | Complete dated Temp Projects in `~/Music/Ableton/Live Recordings` and `.cap` directories in `~/Library/Application Support/so.cap.desktop/recordings`, at least 50 MB private, while the app is closed → `iCloud Drive/Room/Ableton` or `Room/Cap`. |
+
+Additional routes keep 10 GB free in iCloud. Room checks local Live sets
+under `~/Music/Ableton` for recording references and screens Cap metadata
+for external paths. If other projects elsewhere rely on a recording, pin the
+project directory with `room pin "<path>"`. Each project is packaged intact,
+test-extracted and compared by file and resource-fork hashes before upload.
+Only after the upload and eviction are verified does Room recheck the
+original and retire it. `room restore <id>` checks the receipt, restores
+the complete directory at its original path and pins it. Keep the local
+Room state and receipts. On interruption, check Activity, the original and
+`~/Library/Application Support/Room/staging` before retrying.
+
 ## Live terminal dashboard
 
 Run `room tui` in Terminal. The dashboard uses OpenTUI with a local macOS Bun runtime.
@@ -147,9 +205,10 @@ and exits. Run it in macOS Terminal for keyboard controls and live updates.
 
 | Key | View |
 | --- | --- |
-| `1` | Free-space goal, archive status and folder budgets. |
+| `1` | Free-space goal, archive queue, blockers, automatic overages and app-managed storage. |
+| `a` | Manage configured cleanup and package rules from Overview or Review. |
 | `2` | Rule coverage, remaining iCloud capacity and folders that can only be scanned in the foreground. |
-| `3` | Recent transfer events and move IDs. The history list omits filenames. |
+| `3` | Recent cleanups, transfer events and move IDs. The history list omits filenames. |
 | `4` | The active TypeScript config. |
 | `5` | Review the last measured recovery plan, or [the sample proposal](examples/next.run.ts) if none is configured. |
 
@@ -194,7 +253,7 @@ if the source changes; rerun the build to use the new native binary.
 `node native.ts --launcher` builds `.room-build/room` on macOS after the
 dashboard dependencies are installed. This optional launcher reads live disk
 space and the last monitor check before starting the interactive dashboard.
-Folder sizes on the first screen are saved measurements. The launcher delegates
+The first frame uses a live free-space reading. The launcher delegates
 all other commands to the same CLI. Rebuild it if you move the checkout,
 change Node installations or update the bundled Bun runtime.
 
@@ -328,7 +387,7 @@ Monitoring never moves files. Stop the previous service before changing modes:
 | Command | Permission |
 | --- | --- |
 | `node cli.ts start` | Observe only. |
-| `node cli.ts start --until-target` | Archive one eligible video at a time using Downloads and explicitly enabled folder actions until `keepFree` is met or candidates run out. |
+| `node cli.ts start --until-target` | Run approved cleanup and archive rules until `keepFree` is met or candidates run out. |
 | `node cli.ts start --auto` | Legacy limited mode: one batch, up to three files and 1 GB, every 24 hours. |
 
 Room checks quota before starting and at least once per minute between uploads
@@ -339,7 +398,7 @@ Budget overruns are reported, not permission to delete caches or worktrees.
 
 In your active config, use `mac.archive` to narrow the file types, raise the minimum age
 or add `skip` exceptions for Downloads. Finder tags and Room pins are always protected.
-Omit `mac.archive` and set budget archives to review to disable future archiving. The next check reads the config;
+Omit `mac.archive` and set budget archives and management jobs to review to disable future actions. The next check reads the config;
 the active batch continues under the rule it started with.
 
 ## Make space, pause and restore

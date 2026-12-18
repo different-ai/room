@@ -24,6 +24,7 @@ const usage = `Room  /  Storage as code
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
   room audit                  Check cloud capacity, transfer evidence and rule coverage
   room actions [--json]       Preview folder responses and over-budget video queues
+  room maintenance            Preview configured cleanup rules without deleting
   room actions --list <name>  List potential video transfers for one folder budget
   room discover [--with-review]  Find older file groups outside the current rule (read-only)
   room config                 Show the active TypeScript config
@@ -37,7 +38,7 @@ const usage = `Room  /  Storage as code
   room make 20GB --dry-run    Preview without moving files (also supports --json)
   room status                 Progress and storage budgets
   room pause 2h / room resume Pause between files or resume on the next check
-  room pin <path>             Exclude a source video; undo with room unpin <path>
+  room pin <path>             Exclude a video, ZIP or project; undo with room unpin <path>
   room history                Show transfer IDs and outcomes
   room restore last           Restore the latest move or specify its ID; pins the copy
   room stop                   Disable background checks and login startup
@@ -106,6 +107,16 @@ try {
       throw new Error("Unexpected arguments. See room --help.");
   }
   if (values.help) console.log(usage);
+  else if (cmd==="maintenance") {
+    expect(1,"json");
+    const {maintain}=await import("./maintenance.ts");
+    const report=maintain(policy.keepFree);
+    if(machine) console.log(JSON.stringify(report,null,2));
+    else {
+      console.log("Preview · no deletion");
+      for (const row of report) console.log(`${row.kind}: ${row.error ?? `${row.items} candidates · ${gb(row.private)} potential before verification`}`);
+    }
+  }
   else if (cmd==="actions" && values.list!==undefined) {
     expect(1,"list");
     const route=policy.routes.find(r=>r.budget.name===values.list);
@@ -124,7 +135,7 @@ try {
         const state=r.over==null ? "usage unknown" : r.over ? `${gb(r.over)} over` : "within budget";
         console.log(`\n${clean(r.name)} · ${state} · ${clean(r.label)}\n  ${clean(r.detail)}`);
         if ("count" in r) console.log(`  ${r.count} candidates · ${r.potential==null ? "quota unknown" : gb(r.potential)+" potential"} · ${r.conflicts} conflicts · ${r.quotaSkips ?? "?"} quota skips`);
-        if (r.batch) console.log(`  room recovery --list ${r.batch}`);
+        if (r.batch) console.log(r.batch==="temp"?"  room maintenance":`  room recovery --list ${r.batch}`);
       }
     }
   }

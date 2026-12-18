@@ -7,6 +7,7 @@ import policy from "./config.ts";
 import { plan } from "./plan.ts";
 import { recordGrowth } from "./growth.ts";
 import { location, responseText } from "./actions.ts";
+import { rules } from "./jobs.ts";
 import { type Mode, type Snapshot, automaticRoutes, nextBatch, paused, run, snapshot } from "./engine.ts";
 import { file, free, gb, init, read, reserved, save } from "./storage.ts";
 
@@ -73,7 +74,7 @@ function summary(available: number, target: number, held: number, possible?: num
   else {
     lines.push(`${fmt(gap)} short of target`);
     if (recoverable !== null && projectedFree !== null && stillNeeded !== null) {
-      if (recoverable === 0) lines.push("No eligible videos in the last check.");
+      if (recoverable === 0) lines.push("No eligible files in the last check.");
       else if (stillNeeded > 0) {
         lines.push(`Archive could free up to ${fmt(recoverable)} → ${fmt(projectedFree)} free`);
         lines.push(`${fmt(stillNeeded)} still needed elsewhere at current usage`);
@@ -103,7 +104,7 @@ export function inspect(brief: boolean) {
     const live = budget(row.name);
     if (!live.error) Object.assign(row,live,{ error: undefined, foreground: true });
   }
-  const possible = policy.downloads || (setting==="target" && automaticRoutes().length) ? latest?.potential : undefined;
+  const possible = policy.downloads || (setting==="target" && (automaticRoutes().length || latest?.multiple)) ? latest?.potential : undefined;
   const space = headroom(available,policy.keepFree,held,possible);
   return { active, mode: setting, pausedUntil: until || null, nextBatch: next || null,
     free: available, target: policy.keepFree, reserved: held, ...space, latest, budgets: rows.map(row=>{
@@ -125,15 +126,15 @@ export function status(json: boolean, brief: boolean) {
     const state=moving ? "● Active" : !active ? "○ Stopped" : until ? "○ Paused" :
       setting==="monitor" ? "○ Monitor" : latest?.outcome==="working" ? "○ Rechecking" :
       latest?.outcome==="blocked" ? "○ Needs attention" : possible && space.gap ? "○ Waiting" : "○ Idle";
-    lines.push(`${state}   ${from} → ${to}`);
+    lines.push(!moving && latest?.multiple ? `${state}   Automatic rules` : `${state}   ${from} → ${to}`);
     if (moving && brief && process.stdout.isTTY) lines.push(`${JSON.stringify(latest.current)} · ${gb(moving.bytes)}`);
   }
   if (brief) {
-    if (moving) lines.push(`${latest.completed} of ${latest.count} videos moved · ${gb(latest.transferred)} verified`);
+    if (moving) lines.push(`${latest.completed} of ${latest.count} files moved · ${gb(latest.transferred)} verified`);
     else if (!active) { if (!route) lines.push("Stopped"); }
     else if (until) lines.push(`Paused until ${new Date(until).toLocaleString()}`);
     else if (latest?.outcome === "working")
-      lines.push(`Archiving to iCloud · ${latest.completed}/${latest.count} videos verified and off disk`);
+      lines.push(`Archiving to iCloud · ${latest.completed}/${latest.count} files verified and off disk`);
     else if (!space.gap) lines.push("Monitoring");
     else if (!latest || latest.target !== policy.keepFree || latest.outcome === "ready") lines.push(label);
     else if (!(possible===0 && latest.note==="No eligible Downloads videos.")) lines.push(latest.note);
@@ -161,7 +162,8 @@ export function stop() {
 }
 export function start(setting: Mode) {
   if (loaded()) throw new Error("Already running. Use room stop before changing mode.");
-  if (setting !== "monitor" && !policy.downloads && !(setting==="target" && automaticRoutes().length))
+  if (setting !== "monitor" && !policy.downloads && !(setting==="target" &&
+      (automaticRoutes().length || Object.values(rules()).some(r=>r.mode==="automatic"))))
     throw new Error("No archive rule. Review room config or use room start for monitoring only.");
   init();
   mkdirSync(join(home, "Library/LaunchAgents"), { recursive: true });

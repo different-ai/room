@@ -5,5 +5,7 @@ node_modules/
 *.log
 room.local.ts
 recovery.local.ts
+management.local.json
+__pycache__/
 examples/proposed*.ts
 /.room-build/
