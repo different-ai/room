@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import policy from "./config.ts";
 import { plan } from "./plan.ts";
 import { recordGrowth } from "./growth.ts";
-import { type Mode, type Snapshot, nextBatch, paused, run, snapshot } from "./engine.ts";
+import { location, responseText } from "./actions.ts";
+import { type Mode, type Snapshot, automaticRoutes, nextBatch, paused, run, snapshot } from "./engine.ts";
 import { file, free, gb, init, read, reserved, save } from "./storage.ts";
 
 const home = homedir();
@@ -72,11 +73,11 @@ function summary(available: number, target: number, held: number, possible?: num
   else {
     lines.push(`${fmt(gap)} short of target`);
     if (recoverable !== null && projectedFree !== null && stillNeeded !== null) {
-      if (recoverable === 0) lines.push("No eligible videos left in Downloads.");
+      if (recoverable === 0) lines.push("No eligible videos in the last check.");
       else if (stillNeeded > 0) {
-        lines.push(`Downloads could free up to ${fmt(recoverable)} → ${fmt(projectedFree)} free`);
+        lines.push(`Archive could free up to ${fmt(recoverable)} → ${fmt(projectedFree)} free`);
         lines.push(`${fmt(stillNeeded)} still needed elsewhere at current usage`);
-      } else lines.push(`Downloads: up to ${fmt(recoverable)} eligible · stop at target`);
+      } else lines.push(`Archive: up to ${fmt(recoverable)} eligible · stop at target`);
     }
   }
   return lines;
@@ -102,10 +103,13 @@ export function inspect(brief: boolean) {
     const live = budget(row.name);
     if (!live.error) Object.assign(row,live,{ error: undefined, foreground: true });
   }
-  const possible = policy.downloads ? latest?.potential : undefined;
+  const possible = policy.downloads || (setting==="target" && automaticRoutes().length) ? latest?.potential : undefined;
   const space = headroom(available,policy.keepFree,held,possible);
   return { active, mode: setting, pausedUntil: until || null, nextBatch: next || null,
-    free: available, target: policy.keepFree, reserved: held, ...space, latest, budgets: rows };
+    free: available, target: policy.keepFree, reserved: held, ...space, latest, budgets: rows.map(row=>{
+      const budget=policy.stack.resources.find(r=>r.kind==="budget" && r.name===row.name);
+      return {...row,response:budget?.kind==="budget" ? responseText(budget.onOver,budget.from.pattern,setting==="target") : undefined};
+    }) };
 }
 export function status(json: boolean, brief: boolean) {
   const data = inspect(brief);
@@ -114,8 +118,8 @@ export function status(json: boolean, brief: boolean) {
   const space = data, possible = data.recoverable ?? undefined;
   const label = active ? describe(setting) : "Stopped";
   const lines = summary(available,policy.keepFree,held,possible);
-  const route=policy.downloads;
   const moving=latest?.outcome==="working" && latest.current && latest.transfer;
+  const route=moving ? location(moving.folder) : policy.downloads ?? automaticRoutes()[0];
   if (moving || route) {
     const from=route?.from ?? "~/Downloads", to=route?.to ?? "iCloud Drive/Room/Downloads";
     const state=moving ? "● Active" : !active ? "○ Stopped" : until ? "○ Paused" :
@@ -145,7 +149,7 @@ export function status(json: boolean, brief: boolean) {
   if (rows.length) lines.push("", "Monitored folders · usage / budget");
   if (!brief) for (const row of rows) {
     const value = row.error ?? `${gb(row.used!)} / ${gb(row.limit!)}${row.over ? " · over budget" : ""}`;
-    lines.push(`${row.name}: ${value}${"foreground" in row ? " (foreground only)" : ""}`);
+    lines.push(`${row.name}: ${value}${"foreground" in row ? " (foreground only)" : ""} · ${row.response?.label ?? "Alert"}`);
   }
   return lines.join("\n");
 }
@@ -157,7 +161,7 @@ export function stop() {
 }
 export function start(setting: Mode) {
   if (loaded()) throw new Error("Already running. Use room stop before changing mode.");
-  if (setting !== "monitor" && !policy.downloads)
+  if (setting !== "monitor" && !policy.downloads && !(setting==="target" && automaticRoutes().length))
     throw new Error("No archive rule. Review room config or use room start for monitoring only.");
   init();
   mkdirSync(join(home, "Library/LaunchAgents"), { recursive: true });

@@ -92,11 +92,13 @@ function measure(config:Recovery) {
   return project(config,scans,free(),reserved(),quota(),snapshots);
 }
 
-export function discoveryPlan(config:Recovery, livePatterns:readonly string[]):Recovery {
+type AdditionalRoute = {folder:string;files:readonly string[]};
+export function discoveryPlan(config:Recovery, livePatterns:readonly string[],routes:AdditionalRoute[]=[]):Recovery {
   const absolute=(root:string)=>resolve(root.replace(/^~\//,homedir()+"/"));
   const extra:Step[]=["Downloads","Desktop","Movies","Documents","Music","Pictures"].map(folder=>{
     const root=`~/${folder}`;
     const omit=folder==="Downloads" ? [...livePatterns] : [];
+    for (const route of routes) if (route.folder===folder) omit.push(...route.files);
     // A wider search must not re-admit a conflict, pin or stricter age/size exclusion.
     for (const s of config.steps)
       if (s.kind==="file" && absolute(s.root)===absolute(root)) omit.push(s.pattern);
@@ -106,9 +108,9 @@ export function discoveryPlan(config:Recovery, livePatterns:readonly string[]):R
   return {...config,steps:[...config.steps,...extra]};
 }
 
-export async function discover(keepFree:number, patterns:readonly string[], includeReview:boolean, json:boolean) {
+export async function discover(keepFree:number, patterns:readonly string[], includeReview:boolean, json:boolean,routes:AdditionalRoute[]=[]) {
   const base:Recovery=includeReview ? await localPlan() : {keepFree,cloudReserve:"10 GB",steps:[]};
-  const config=discoveryPlan({...base,keepFree},patterns);
+  const config=discoveryPlan({...base,keepFree},patterns,routes);
   const report=summarize(measure(config));
   const extra=report.batches.slice(base.steps.length);
   const candidates=extra.flatMap(b=>b.groups.map(g=>({source:b.name,...g})))
@@ -165,6 +167,6 @@ export function reviewRecovery(config:Recovery,args=process.argv.slice(2)) {
     potential:b.unavailable ? "unknown" : gb(b.potential),uncredited:gb(b.uncredited),"free after":gb(b.projected),"quota skips":b.noQuota})));
   console.log(`APFS snapshots: ${plan.snapshots ?? "unknown"} · uncredited allocations have no confirmed private bytes.`);
   console.log(`Conditional forecast: ${gb(plan.projected)} free · ${gb(plan.upload)} to upload · ${plan.shortfall ? gb(plan.shortfall)+" short" : gb(plan.projected-plan.target)+" above target"}`);
-  console.log("Manual batches only. Recheck after each batch and stop at the goal. Only Downloads videos can transfer automatically.");
+  console.log("Manual batches only. Recheck after each batch and stop at the goal. Live archive rules are separate.");
   console.log("Use --list <batch> for paths or --reveal <batch> [rank] to select in Finder.");
 }

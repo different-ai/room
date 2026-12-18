@@ -6,14 +6,18 @@ export type Folders = { kind: "folders" | "worktrees"; root: string; pattern: st
 type Target = { kind: "target"; name: string; provider: "iCloud" | "folder"; path: string };
 export type ArchiveFile = Readonly<{ name: string; ageDays: number; pinned: boolean; kind?: "file" | "folder" }>;
 type Archive = { from: Files; after: Age; to: Target; skip?: (file: ArchiveFile) => boolean };
-type Budget = { from: Folders; limit: Size };
+export type Response =
+  | { kind:"review"; label:string; detail:string; batch?:string }
+  | { kind:"archive"; mode:"review"|"automatic"; files:readonly ("*.mov"|"*.mp4")[];
+      after:Age; minimum?:Size; skip?:Archive["skip"] };
+type Budget = { from: Folders; limit: Size; onOver?:Response };
 type Disk = {
   kind: "disk"; name: string; path: string; keepFree: Size;
   archive(name: string, policy: Archive): Declaration<ArchiveRule>;
-  budget(name: string, policy: Budget | { path: string; limit: Size }): Declaration<BudgetRule>;
+  budget(name: string, policy: Budget | { path: string; limit: Size; onOver?:Response }): Declaration<BudgetRule>;
 };
 type ArchiveRule = Archive & { kind: "archive"; name: string; disk: Disk };
-type BudgetRule = Budget & { kind: "budget"; name: string; disk: Disk };
+export type BudgetRule = Budget & { kind: "budget"; name: string; disk: Disk };
 type Resource = Target | Disk | ArchiveRule | BudgetRule;
 type Declaration<T extends Resource> = Generator<Resource, T, void>;
 
@@ -65,7 +69,7 @@ export const Local = {
       budget(name, policy) {
         bytes(policy.limit);
         const from = "path" in policy ? source(policy.path) : policy.from;
-        return declare<BudgetRule>({ from, limit: policy.limit, kind: "budget", name, disk });
+        return declare<BudgetRule>({ from, limit: policy.limit, onOver:policy.onOver, kind: "budget", name, disk });
       },
     };
     return declare(disk);

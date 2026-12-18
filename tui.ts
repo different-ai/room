@@ -93,7 +93,7 @@ function draw() {
           const size=item.bytes<1e6 ? `${Math.ceil(item.bytes/1000)} KB` : fmt(item.bytes);
           row(p(clean(item.id).slice(0,13).padEnd(16),blue),p(size.padEnd(11)),p(item.conflict ? "Name conflict" : "Check history",amber));
           if (item.conflict) {
-            row(p("Same name in Downloads and iCloud.",muted));
+            row(p("Same name in source and iCloud.",muted));
             row(p("Both copies kept. Review before replacing.",muted));
           }
         }
@@ -271,7 +271,8 @@ function scan(force = false) {
 }
 // Watch the directory: progress.json is replaced by an atomic rename on every transition.
 let changes: FSWatcher | undefined, pending: ReturnType<typeof setTimeout> | undefined;
-let downloads: FSWatcher | undefined, inventoryTimer: ReturnType<typeof setTimeout> | undefined;
+const watchers:FSWatcher[]=[];
+let inventoryTimer: ReturnType<typeof setTimeout> | undefined;
 function queueInventory() {
   clearTimeout(inventoryTimer);
   inventoryTimer=setTimeout(()=>{
@@ -279,12 +280,13 @@ function queueInventory() {
     else if (!live?.latest?.transfer) refreshScan("archive");
   },150);
 }
-if (policy.downloads) {
+for (const folder of [...(policy.downloads ? ["Downloads"] : []), ...policy.routes.filter(r=>r.mode==="automatic").map(r=>r.folder)]) {
   try {
-    downloads=watch(join(homedir(),"Downloads"),(_,name)=>{
+    const watcher=watch(join(homedir(),folder),(_,name)=>{
       if (!name || /\.(mov|mp4)$/i.test(name)) queueInventory();
     });
-    downloads.on("error",()=>downloads?.close());
+    watcher.on("error",()=>watcher.close());
+    watchers.push(watcher);
   } catch { /* Scheduled refreshes cover folders unavailable to the watcher. */ }
 }
 try {
@@ -303,7 +305,8 @@ try {
 const fast=setInterval(refresh,1000), slow=setInterval(scan,300000);
 ui.on("destroy",()=>{
   changes?.close();clearTimeout(pending);
-  downloads?.close();clearTimeout(inventoryTimer);
+  for (const watcher of watchers) watcher.close();
+  clearTimeout(inventoryTimer);
   done=true;clearInterval(fast);clearInterval(slow);clearInterval(pulse);clearTimeout(dismiss);
   for (const child of children) child.kill();
 });
