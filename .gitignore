@@ -4,4 +4,6 @@ node_modules/
 .env.*
 *.log
 room.local.ts
+recovery.local.ts
 examples/proposed*.ts
+/.room-build/

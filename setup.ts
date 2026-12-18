@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { bytes } from "./room.ts";
 import { hasLocalConfig, localConfig } from "./config.ts";
 
-export const setupPrompt = `Set up https://github.com/different-ai/room/tree/config on my Mac.
+export const setupPrompt = `Set up https://github.com/different-ai/room/tree/main on my Mac.
 Follow AGENTS.md. Aim for 100 GB free and tailor the folder budgets
 to this Mac. Show me a read-only plan. Ask before moving files or
 starting a background service.`;

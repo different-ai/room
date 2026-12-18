@@ -25,6 +25,7 @@ export function fitQuota(items: readonly { bytes: number; allocated: number }[],
 // Upper bound on progress toward the goal. APFS may share blocks.
 export function capacity(gap: number, candidates: number | null, cloud: number | null, fitting?: number) {
   if (gap === 0) return { maximum: 0, residual: 0, bound: "Target met" };
+  if (candidates === 0) return { maximum: 0, residual: gap, bound: "Eligible files" };
   if (cloud === null || candidates === null)
     return { maximum: null, residual: null, bound: cloud === null ? "Quota unknown" : "Inventory unknown" };
   const maximum = Math.min(gap, candidates, cloud, fitting ?? Infinity);

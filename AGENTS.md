@@ -9,7 +9,7 @@ or install a cloud account.
 
 1. **Find the checkout.** Reuse this repo if you're in it. Otherwise check
    `~/room` and `command -v room`. For a new install, clone with
-   `git clone --branch config https://github.com/different-ai/room.git ~/room`.
+   `git clone --branch main https://github.com/different-ai/room.git ~/room`.
    Never overwrite an existing directory or switch a user's branch. Run the
    commands below from the Room checkout.
 2. **Check prerequisites.** Use macOS and Node.js 24.2 or newer (`node -v`).

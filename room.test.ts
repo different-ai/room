@@ -11,8 +11,9 @@ import simple from "./simple.ts";
 import { room, Room as Live } from "./policy.ts";
 import { decide, legacy, select, type Item } from "./engine.ts";
 import { capacity, fitQuota } from "./quota.ts";
+import { project, reviewRecovery, type Recovery } from "./recovery.ts";
 import { activity, type State } from "./audit.ts";
-import { cells, liveOverview, overview, proposalNeeded, type Row } from "./overview.ts";
+import { cells, liveOverview, overview, overviewPanels, proposalNeeded, transferStage, type Row } from "./overview.ts";
 import { spacePrompt } from "./prompt.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 
@@ -57,6 +58,31 @@ test("first setup plans against existing folders without enabling transfers or r
   writeFileSync(service, "existing");
   assert.notEqual(spawnSync(process.execPath, ["cli.ts","init"], opts).status, 0);
   assert.equal(existsSync(local), false);
+});
+
+test("review charges whole packages across batches and never spends the iCloud reserve", () => {
+  const step = {kind:"package",root:"~/Movies",pattern:"*.cap",to:"Room/Projects",after:"30d",review:"Test a restore"} as const;
+  const config:Recovery = {keepFree:100e9,cloudReserve:"10 GB",steps:[
+    {id:"models",name:"Models",kind:"reinstall",paths:["~/Models"],after:"30d",review:"Check availability"},
+    {...step,id:"movies",name:"Movies"},
+    {...step,id:"other",name:"Other",root:"~/Other"},
+  ]};
+  const item = (logical:number,physical:number) => ({path:"private",private:physical,logical,parts:[]});
+  const scans = {
+    models:{items:[item(2e9,1e9)],excluded:{}},
+    movies:{items:[item(2e9,1e8),item(5e8,4e8)],excluded:{}},
+    other:{items:[item(1e8,1e8)],excluded:{}},
+  };
+  const result=project(config,scans,10e9,1e9,10.5e9);
+  assert.equal(result.upload,5e8);
+  assert.equal(result.projected,11.4e9);
+  assert.equal(result.shortfall,89.6e9);
+  assert.deepEqual(result.batches.map(b=>b.noQuota),[0,1,1]);
+  const offline=project(config,scans,10e9,0,null);
+  assert.equal(offline.upload,0);
+  assert.equal(offline.projected,11e9);
+  assert.throws(()=>reviewRecovery(config,["--apply"]),/No apply mode/);
+  assert.throws(()=>reviewRecovery({...config,steps:[{...step,id:"movies",name:"Movies",after:"1d"}]},[]),/protection floor/);
 });
 
 test("live stacks bind the disk and iCloud references, and reject unsupported transfer routes", () => {
@@ -139,7 +165,7 @@ test("the overview distinguishes a shortfall, a reachable target and an unknown 
   const text = (data:ReturnType<typeof liveOverview>,frame:number) =>
     overview(data,72,{frame}).map(r=>r.map(([t])=>t).join("")).join("\n");
   const initial=text(view,0);
-  assert.match(initial,/20 GB +Still needed/);
+  assert.match(initial,/20 GB still needed/);
   assert.match(initial,/80 GB free/);
   assert.match(initial,/2 of 4 videos moved/);
   assert.doesNotMatch(initial,/private.mov/);
@@ -149,14 +175,15 @@ test("the overview distinguishes a shortfall, a reachable target and an unknown 
   assert.match(prompt,/100 GB free/);
   assert.match(prompt,/20 GB more/);
   assert.doesNotMatch(prompt,/private\.mov|88 GB more/);
-  assert.ok(text(view,6).indexOf("━")>initial.indexOf("━"));
+  assert.match(initial,/● Active +Downloads .*→ +iCloud Drive\/Room\/Downloads/);
+  assert.notEqual(text(view,6),initial);
   assert.match(text({...view,...capacity(s.gap,35e9,60e9)},1),/Goal within reach/);
-  assert.match(text({...view,...capacity(s.gap,35e9,null)},1),/Quota unknown/);
+  assert.match(text({...view,activity:"Waiting",progress:null,...capacity(s.gap,35e9,null)},1),/iCloud quota unknown/);
   for (const idle of [liveOverview({...s,pausedUntil:Date.now()+10000}),liveOverview({...s,latest:{...s.latest!,current:undefined}})])
     assert.equal(text(idle,0),text(idle,6));
 });
 
-function lockerView(free:number, possible:number|null, reserved=0, target=100e9) {
+function goalView(free:number, possible:number|null, reserved=0, target=100e9) {
   const gap=Math.max(0,target+reserved-free);
   return {
     free, target, reserved, gap, ...capacity(gap,possible,1000e9),
@@ -165,46 +192,77 @@ function lockerView(free:number, possible:number|null, reserved=0, target=100e9)
   } satisfies ReturnType<typeof liveOverview>;
 }
 
-function slots(rows:Row[]) {
-  const grid=rows.filter(r=>r[0]?.[0]==="│ ").map(r=>r.map(([s])=>s).join("").split("│")[1]).join("");
+const plain = (rows:Row[]) => rows.map(r=>r.map(([s])=>s).join("")).join("\n");
+
+function gridCounts(rows: Row[]) {
+  const grid = rows.filter(row=>row[0]?.[0]==="│ ").map(row=>plain([row]).split("│")[1]).join("");
   assert.equal(grid.replaceAll(" ","").length,100);
   return ["□","↑","■"].map(c=>grid.split(c).length-1);
 }
 
-test("the locker opens with measured free space, not transferred bytes or the forecast", () => {
-  const current=lockerView(11.02e9,3.79e9);
+test("the grid separates measured free space from potential and verified bytes", () => {
+  const current=goalView(11.02e9,3.79e9);
   const moved={...current,progress:{...current.progress,completed:15,transferred:8e9}};
   for (const width of [48,72,80,116]) {
     const rows=overview(current,width,{interactive:true,height:24});
     assert.ok(rows.every(row=>cells(row)<=width));
-    assert.deepEqual(slots(rows),[11,4,85]);
-    assert.deepEqual(slots(overview(moved,width)),[11,4,85]);
-    assert.deepEqual(slots(overview(lockerView(12.02e9,2.79e9),width)),[12,3,85]);
+    assert.match(plain(rows),/11.02 GB free[\s\S]*100 GB target[\s\S]*88.98 GB to go/);
+    assert.doesNotMatch(plain(rows),/slot/i);
+    assert.deepEqual(gridCounts(rows),[11,3,86]);
+    assert.deepEqual(gridCounts(overview(moved,width)),gridCounts(rows));
+    assert.deepEqual(gridCounts(overview(goalView(11.02e9,null),width)),[11,0,89]);
   }
-  assert.deepEqual(slots(overview(lockerView(12e9,null),72)),[12,0,88]);
-  assert.deepEqual(slots(overview(lockerView(97e9,0),72)),[97,0,3]);
-  assert.deepEqual(slots(overview(lockerView(99.99e9,0),72)),[99,0,1]);
-  assert.deepEqual(slots(overview(lockerView(99.99e9,1e9),72)),[99,1,0]);
-  assert.deepEqual(slots(overview(lockerView(105e9,10e9),72)),[100,0,0]);
-  assert.deepEqual(slots(overview(lockerView(40e9,20e9,5e9,75e9),72)),[50,25,25]);
-  assert.deepEqual(slots(overview({...current,...capacity(current.gap,3.79e9,2e9,1e9)},72)),[11,1,88]);
+  assert.deepEqual(gridCounts(overview(goalView(99.99e9,1e9),72)),[99,1,0]);
+  assert.deepEqual(gridCounts(overview(goalView(105e9,10e9),72)),[100,0,0]);
+  assert.deepEqual(gridCounts(overview(goalView(40e9,20e9,5e9,75e9),72)),[50,25,25]);
 });
 
-test("the wave moves across eligible slots only while a file is in flight", () => {
-  const current=lockerView(11e9,4e9);
+test("live detail follows the current move ID and never leaks into snapshots", () => {
+  const current={...goalView(17e9,4e9),current:"Demo\x1b.mov",transfer:{id:"new",bytes:82e6},netChange:34e6};
+  const events=[{id:"old",event:"released",bytes:42,at:""},{id:"new",event:"moved",bytes:82e6,at:""}];
+  const stage=transferStage(current.transfer.id,events);
+  assert.equal(stage,"Freeing space");
+  assert.equal(transferStage("next",events),"Preparing");
+  const screen=plain(overview(current,72,{interactive:true,stage,frame:2}));
+  assert.match(screen,/Freeing space +Demo\?\.mov +82 MB/);
+  assert.match(screen,/Free space this run +\+34 MB/);
+  assert.doesNotMatch(plain(overview(current,72)),/Demo/);
+  assert.doesNotMatch(plain(overview({...current,progress:null},72,{interactive:true})),/Demo/);
+});
+
+test("only the active transfer animates", () => {
+  const current=goalView(11e9,4e9);
   const render=(data:ReturnType<typeof liveOverview>,frame?:number)=>overview(data,80,{interactive:true,frame});
-  const arrows=(rows:Row[])=>rows.flat().filter(([s])=>s.trim()==="↑").slice(0,4).map(([,color])=>color);
-  const first=arrows(render(current,2));
-  const last=arrows(render(current,12));
-  assert.notEqual(first[0],first[3]);
-  assert.equal(first[0],last[3]);
-  assert.deepEqual(slots(render(current)),slots(render(current,12)));
+  const first=render(current,2), later=render(current,12);
+  assert.notDeepEqual(first.slice(0,7),later.slice(0,7));
+  assert.deepEqual(gridCounts(first),gridCounts(later));
+  assert.notEqual(plain(first),plain(later));
   for (const activity of ["Paused","Stopped","Blocked","Waiting","Monitor"] as const) {
     const inactive={...current,activity};
     assert.deepEqual(render(inactive,2),render(inactive,12));
   }
   const between={...current,progress:{...current.progress,inFlight:false}};
   assert.deepEqual(render(between,2),render(between,12));
+});
+
+test("the transfer dock stays separate from long budgets and shows the real route and stage", () => {
+  const current={...goalView(17e9,4e9),current:"Recording.mov",transfer:{id:"now",bytes:82e6},netChange:34e6,
+    budgets:Array.from({length:11},(_,i)=>({name:`Folder ${i}`,used:1e9,limit:2e9})),
+    route:{from:"~/Downloads",to:"iCloud Drive/Room/Downloads",age:"30d",files:["*.mov"]} as const};
+  for (const width of [48,60,72,80,116]) {
+    const opts={interactive:true,height:27,frame:5,stage:"Uploading",last:{name:"Previous.mov",at:new Date().toISOString(),bytes:3e6}};
+    const {rows,dock}=overviewPanels(current,width,opts);
+    assert.ok([...rows,...dock].every(row=>cells(row)<=width));
+    assert.match(plain(rows),/Folder 10/);
+    assert.doesNotMatch(plain(rows),/Recording.mov/);
+    assert.match(plain(dock),/● Active[\s\S]*Downloads .*→ +iCloud Drive\/Room\/Downloads/);
+    assert.match(plain(dock),/Uploading +Recording.mov +82 MB/);
+    assert.match(plain(dock),/10 of 30 videos moved/);
+    assert.doesNotMatch(plain(dock),/Previous/);
+    const idle=overviewPanels({...current,activity:"Idle",progress:null,maximum:0},width,opts).dock;
+    assert.match(plain(idle),/No eligible videos[\s\S]*Last moved/);
+    assert.doesNotMatch(plain(idle),/● Active|Recording\.mov|Uploading|◆/);
+  }
 });
 
 test("the last transfer does not bring back candidates from an earlier audit", () => {
@@ -216,8 +274,34 @@ test("the last transfer does not bring back candidates from an earlier audit", (
   };
   const scan={at:1000,eligible:4e9,cloud:50e9,budgets:[],fit:null,
     route:{from:"~/Downloads",to:"iCloud Drive/Room/Downloads",age:"30d",files:["*.mov"]} as const};
-  assert.deepEqual(slots(overview(liveOverview(s,scan),72)),[15,0,85]);
-  assert.deepEqual(slots(overview(liveOverview(s,{...scan,at:3000,eligible:2e9}),72)),[15,2,83]);
+  assert.equal(liveOverview(s,scan).maximum,0);
+  assert.equal(liveOverview(s,{...scan,at:3000,eligible:2e9}).maximum,2e9);
+  const empty = {...s,latest:{...s.latest!,note:"No eligible Downloads videos.",count:0}};
+  const initial = plain(overview(liveOverview(empty),72));
+  assert.match(initial,/Checking Downloads/);
+  assert.doesNotMatch(initial,/Blocked|No eligible|Needs attention/);
+  const finished = plain(overview(liveOverview(empty,{...scan,at:3000,eligible:0,conflicts:1,budgets:undefined}),72));
+  assert.match(finished,/No eligible videos/);
+  assert.match(finished,/1 name conflict skipped/);
+  assert.match(finished,/50 GB free in iCloud/);
+  assert.doesNotMatch(finished,/Blocked|Checking Downloads/);
+  assert.equal(activity({...empty,latest:{...empty.latest,note:"Upload timed out"}},0),"Blocked");
+});
+
+test("idle auto-archive explains why the queue is empty without counting a conflict twice", () => {
+  const idle = { ...goalView(17e9,0), activity:"Idle", progress:null, count:0, conflicts:1,
+    review:1, reviewConflicts:1, breakdown:{ recent:15, offline:5, protectedCount:0, nextAgeAt:Date.now()+86400000 } } as const;
+  for (const width of [48,72,116]) {
+    const rows=overview(idle,width,{interactive:true});
+    assert.ok(rows.every(row=>cells(row)<=width));
+    const text=plain(rows);
+    assert.match(text,/21 checked · 15 too recent · 5 not local/);
+    assert.match(text,/Next video reaches/);
+    assert.match(text,/1 name conflict skipped · review in 3 Activity/);
+    assert.match(text,/Auto-archive on/);
+    assert.doesNotMatch(text,/transfer to review|Freeing up space|Blocked/);
+  }
+  assert.doesNotMatch(plain(overview({...idle,activity:"Stopped"},72)),/Auto-archive on/);
 });
 
 test("explicit folder paths drive live measurements regardless of the budget name", t => {

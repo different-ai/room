@@ -118,9 +118,11 @@ func move(_ src: URL, _ dst: URL, _ expected: String, _ id: String) throws {
         cloned.st_nlink == 1 && cloned.st_flags == s.st_flags, "Source changed during clone")
     let copy = try info(dst)
     let deadline = Date().addingTimeInterval(900)
+    var delay = 0.15
     while try !uploaded(dst) {
         try check(Date() < deadline, "Upload timed out; original retained")
-        Thread.sleep(forTimeInterval: 2)
+        Thread.sleep(forTimeInterval: delay)
+        delay = min(2, delay * 1.5)
     }
     try check(try digest(dst) == sum && digest(src) == sum, "SHA-256 mismatch")
     try directory(dst.deletingLastPathComponent())
@@ -135,13 +137,15 @@ func move(_ src: URL, _ dst: URL, _ expected: String, _ id: String) throws {
     try record("moved", id, src, s.st_size, hash)
     try fm.evictUbiquitousItem(at: dst)
     let until = Date().addingTimeInterval(60)
+    delay = 0.05
     while true {
         let v = try URL(fileURLWithPath: dst.path).resourceValues(forKeys: keys)
         let blocks = try info(dst).st_blocks
         if v.ubiquitousItemDownloadingStatus == .notDownloaded && v.ubiquitousItemIsUploaded == true &&
             v.ubiquitousItemHasUnresolvedConflicts == false && blocks == 0 { break }
         try check(Date() < until, "Moved; space release not confirmed")
-        Thread.sleep(forTimeInterval: 0.5)
+        Thread.sleep(forTimeInterval: delay)
+        delay = min(0.5, delay * 2)
     }
     try record("released", id, src, s.st_size, hash)
 }
