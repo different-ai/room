@@ -1,17 +1,21 @@
 import { createCliRenderer, TextRenderable } from "@opentui/core";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { readFileSync, watch, type FSWatcher } from "node:fs";
 import { recent, type Audit, type State } from "./audit.ts";
+import { history, type Event } from "./engine.ts";
 import { copyPrompt } from "./prompt.ts";
+import { inspect } from "./service.ts";
+import { state } from "./storage.ts";
 import { configName, configPath } from "./config.ts";
 import type { Review } from "./examples/next.run.ts";
+import { hasRecovery, type RecoverySummary } from "./recovery.ts";
 import { amber, blue, cells, clean, clip, fmt, ink, line, liveOverview, mint, moving, muted,
-  overview, p, paper, promptAction, proposalNeeded, quiet, red, ruleRows, spaces, type Row } from "./overview.ts";
+  overviewPanels, p, paper, promptAction, proposalNeeded, quiet, red, ruleRows, spaces, transferStage, waveFrames, type Row } from "./overview.ts";
 import { layout, contentWidth, tabs } from "./layout.ts";
 
 const node = process.argv[2] || "node";
-const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
+const scanner = fileURLToPath(new URL("./audit.ts", import.meta.url));
 const ui = await createCliRenderer({ backgroundColor: paper, screenMode: "alternate-screen", useMouse: false,
   consoleMode: "disabled", exitOnCtrlC: true, maxFps: 15 });
 const panel = new TextRenderable(ui, { width:"100%", height:"100%", wrapMode:"none", selectable:false });
@@ -19,11 +23,25 @@ ui.root.add(panel);
 const time = (s: number|string) => new Date(s).toTimeString().slice(0,8);
 const reduceMotion = process.env.ROOM_REDUCE_MOTION === "1";
 let pulse: ReturnType<typeof setInterval> | undefined, frame = 0;
-let live: State | undefined, audit: Audit | undefined, proposal: Review | undefined;
+let live: State | undefined, archive: Omit<Audit,"budgets"> | undefined, folders: Audit["budgets"] | undefined;
+let proposal: Review | undefined;
+let recovery: RecoverySummary | undefined;
 let journal: ReturnType<typeof recent> | undefined;
+let last: Event | undefined;
+function refreshJournal() {
+  const events=history();
+  journal=recent(events);
+  last=events.find(e=>e.event==="released");
+}
 let reviewing = false, reviewError = "";
-let tab = 0, scroll = 0, limit = 0, scanning = false, polling = false, done = false;
-let auditError = "", liveError = "";
+let tab = 0, scroll = 0, limit = 0, done = false;
+const loading = new Set<string>();
+const errors = { status:"", archive:"", folders:"" };
+function currentView(state: State) {
+  const view = liveOverview(state,archive,folders);
+  return { ...view, scanFailed:!!errors.archive, checking:view.checking && !errors.archive,
+    checkingFolders:view.checkingFolders && !errors.folders };
+}
 let notice = "", dismiss: ReturnType<typeof setTimeout> | undefined;
 let config = "";
 const children = new Set<ReturnType<typeof execFile>>();
@@ -31,19 +49,21 @@ const children = new Set<ReturnType<typeof execFile>>();
 function draw() {
   if (done) return;
   const width = ui.width, height = ui.height;
-  const home = live ? liveOverview(live,audit) : undefined;
-  const animate = tab===0 && home && moving(home) && !liveError && !reduceMotion && width>=52 && height>=14;
+  const home = live ? currentView(live) : undefined;
+  const audit = archive && { ...archive, budgets:folders ?? [] };
+  const animate = tab===0 && home && moving(home) && !errors.status && !reduceMotion && width>=52 && height>=13;
   if (animate && !pulse) {
-    pulse=setInterval(()=>{frame=(frame+1)%16;draw();},120);
+    pulse=setInterval(()=>{frame=(frame+1)%waveFrames;draw();},80);
   } else if (!animate && pulse) {
     clearInterval(pulse); pulse=undefined; frame=0;
   }
-  if (width < 52 || height < 14) {
+  if (width < 52 || height < 13) {
     panel.content = ` Room  /  ${live ? fmt(live.free)+" free" : "Connecting"}\n Enlarge to 52 × 14.  q Quit`;
     return;
   }
   const w = contentWidth(width), small = w < 72;
   const rows: Row[] = [];
+  let dock:Row[]=[];
   const pair = (left: Row, right: Row): Row => [...left,p(spaces(w-cells(left)-cells(right))),...right];
   const rule = [p("─".repeat(w),line)];
   const row = (...s: Row) => rows.push(s);
@@ -52,7 +72,10 @@ function draw() {
   const blank = () => row();
   const logs = audit?.transfers;
   if (tab===0 && home) {
-    rows.push(...overview(home,w,{interactive:true,height,frame:animate ? frame : undefined,notice}));
+    const stage=home.transfer ? transferStage(home.transfer.id,journal ?? []) : undefined;
+    const panels=overviewPanels(home,w,{interactive:true,height,stage,frame:animate ? frame : undefined,notice,recovery:hasRecovery,last});
+    rows.push(...panels.rows);
+    dock=errors.status ? [rule,[p("Transfer status unavailable · r to retry",amber)]] : panels.dock;
   } else if (tab === 1 && home) {
     rows.push(...ruleRows(home,audit,w,notice));
   } else if (tab === 2) {
@@ -60,6 +83,18 @@ function draw() {
     const entries = journal ?? logs?.recent;
     if (entries) {
       if (logs) row(p(clip(`${fmt(logs.bytes)} off disk · ${logs.local} local · ${logs.review} to review`,w),muted));
+      if (logs?.reviewItems.length) {
+        blank();
+        title("Needs review");
+        for (const item of logs.reviewItems) {
+          const size=item.bytes<1e6 ? `${Math.ceil(item.bytes/1000)} KB` : fmt(item.bytes);
+          row(p(clean(item.id).slice(0,13).padEnd(16),blue),p(size.padEnd(11)),p(item.conflict ? "Name conflict" : "Check history",amber));
+          if (item.conflict) {
+            row(p("Same name in Downloads and iCloud.",muted));
+            row(p("Both copies kept. Review before replacing.",muted));
+          }
+        }
+      }
       blank();
       row(p("TIME       MOVE ID          SIZE        STATE",quiet));
       for (const e of entries) {
@@ -86,6 +121,42 @@ function draw() {
         }
       }
       rows.push(current);
+    }
+  } else if (tab === 4 && hasRecovery) {
+    title("Recovery plan","Review only");
+    row(p("No transfers or cleanup scheduled here.",muted));
+    if (reviewError) row(p(reviewError,red));
+    if (reviewing) row(p("Checking files, projects and test caches…",blue));
+    if (recovery) {
+      const a=recovery;
+      blank();
+      title(`${fmt(a.available)} free at scan`,`${fmt(a.target)} goal`);
+      split([p("If all batches clear",muted)],[p(`${fmt(a.projected)} free`,blue,true)]);
+      const gap=a.target-a.projected;
+      split([p(`${fmt(a.upload)} to upload`,muted)],[p(`${fmt(Math.abs(gap))} ${gap>0 ? "short" : "above goal"}`,gap>0 ? amber : mint)]);
+      rows.push(rule);
+      title("Batch", "Items    Potential");
+      for (const b of a.batches) {
+        const label=small ? b.id : `${b.id.padEnd(11)}${b.name}`;
+        const value=b.unavailable ? "Unavailable" : `${b.count.toString().padStart(4)}  ${fmt(b.potential).padStart(11)}`;
+        split([p(clip(clean(label),w-value.length-1))],[p(value,b.unavailable ? amber : blue)]);
+      }
+      rows.push(rule);
+      row(p("List files: room recovery --list desktop",blue));
+      row(p("Use a batch ID from the first column.",muted));
+      if (a.cloud===null) row(p("iCloud quota unknown · uploads excluded",amber));
+      for (const b of a.batches) {
+        blank();
+        title(clean(b.id), b.action);
+        if (b.destination) row(p(clip(clean(b.destination),w),blue));
+        if (b.noQuota) row(p(`${b.noQuota} excluded by iCloud quota`,amber));
+        let text="";
+        for (const word of clean(b.review).split(" ")) {
+          if (text && text.length+word.length+1>w) { row(p(text,muted)); text=""; }
+          text+=text ? ` ${word}` : word;
+        }
+        if (text) row(p(text,muted));
+      }
     }
   } else if (tab === 4) {
     title("Proposed rules", "Read only");
@@ -117,8 +188,12 @@ function draw() {
     }
   } else row(p("Reading free space…",muted));
 
-  const refresh = liveError || auditError || (tab===4 && proposal ? `Review ${time(proposal.at)}` : scanning ? "Checking…" : audit ? `Audit ${time(audit.at)}` : "");
-  const page = layout(rows,{width,height,tab,scroll,refresh,error:!!(liveError||auditError)});
+  const error = errors.status || errors.archive || errors.folders;
+  const review=recovery ?? proposal;
+  const refresh = error || (tab===4 && review ? `Review ${time(review.at)}` :
+    loading.has("archive") ? "Checking archive…" : loading.has("folders") ? "Scanning folders…" :
+    audit ? `Audit ${time(audit.at)}` : "");
+  const page = layout(rows,{width,height,tab,scroll,refresh,error:!!error,dock});
   limit=page.limit;
   scroll=page.scroll;
   panel.content=page.content;
@@ -128,49 +203,79 @@ function loadReview() {
   if (done || reviewing) return;
   reviewing=true;
   reviewError="";
-  const path=fileURLToPath(new URL("./examples/next.run.ts",import.meta.url));
-  const child=execFile(node,[path,"--json"],{timeout:240_000},(err,out)=>{
+  const args=hasRecovery ? [fileURLToPath(new URL("./cli.ts",import.meta.url)),"recovery"] :
+    [fileURLToPath(new URL("./examples/next.run.ts",import.meta.url))];
+  const child=execFile(node,[...args,"--json"],{timeout:265_000},(err,out)=>{
     children.delete(child);
     if (done) return;
     try {
       if (err) throw err;
-      proposal=JSON.parse(out);
-    } catch { reviewError="Proposal unavailable · r retry"; }
+      if (hasRecovery) recovery=JSON.parse(out);
+      else proposal=JSON.parse(out);
+    } catch {
+      recovery=undefined; proposal=undefined;
+      reviewError="Proposal unavailable · r retry";
+    }
     reviewing=false;
     draw();
   });
   children.add(child);
 }
 
-function refresh(full = false) {
-  if (done || (full ? scanning : polling)) return;
-  if (full) {
-    scanning=true;
-    try { config=readFileSync(configPath,"utf8"); }
-    catch { config="Config unavailable"; }
-  } else polling=true;
-  const child=execFile(node,[cli,...(full ? ["audit"] : []),"--json"],{timeout:full ? 90_000 : 5_000},(err,out)=>{
+function refresh() {
+  if (done) return;
+  try {
+    const previous = live?.latest;
+    live = inspect(true);
+    if (previous && previous.at !== live.latest?.at && live.latest?.outcome !== "working") refreshScan("archive");
+    if (previous?.transfer?.id !== live.latest?.transfer?.id) frame=0;
+    if (!journal || live.latest?.transfer || previous?.transfer || previous?.at!==live.latest?.at) refreshJournal();
+    errors.status="";
+  } catch { errors.status="Status unavailable · r retry"; }
+  draw();
+}
+
+function refreshScan(part: "archive" | "folders", force = false) {
+  if (done || loading.has(part)) return;
+  loading.add(part);
+  const timeout = part === "folders" ? 240_000 : 90_000;
+  const child=execFile(node,[scanner,part,force ? "fresh" : "cached"],{timeout},(err,out)=>{
     children.delete(child);
     if (done) return;
     try {
       if (err) throw err;
-      if (full) { audit=JSON.parse(out); auditError=""; }
-      else {
-        live=JSON.parse(out); liveError="";
-        if (tab===2) journal=recent();
-      }
+      const result = JSON.parse(out);
+      if (part === "folders") folders=result;
+      else archive=result;
+      errors[part]="";
     } catch {
-      if (full) auditError="Audit unavailable · r retry";
-      else liveError="Status unavailable · r retry";
+      errors[part]=`${part} unavailable · r retry`;
     }
-    if (full) scanning=false; else polling=false;
+    loading.delete(part);
     draw();
   });
   children.add(child);
-  if (full) draw();
 }
-const fast=setInterval(()=>refresh(),3000), slow=setInterval(()=>refresh(true),300000);
+function scan(force = false) {
+  try { config=readFileSync(configPath,"utf8"); }
+  catch { config="Config unavailable"; }
+  refreshScan("archive");
+  refreshScan("folders",force);
+  draw();
+}
+// Watch the directory: progress.json is replaced by an atomic rename on every transition.
+let changes: FSWatcher | undefined, pending: ReturnType<typeof setTimeout> | undefined;
+try {
+  changes=watch(state,(_,name)=>{
+    if (name && !["progress.json","budgets.json","paused-until","events.jsonl"].includes(name)) return;
+    if (!name || name==="events.jsonl") journal=undefined;
+    if (!pending) pending=setTimeout(()=>{pending=undefined;refresh();},32);
+  });
+  changes.on("error",()=>changes?.close());
+} catch { /* A new installation may not have a state directory yet. */ }
+const fast=setInterval(refresh,1000), slow=setInterval(scan,300000);
 ui.on("destroy",()=>{
+  changes?.close();clearTimeout(pending);
   done=true;clearInterval(fast);clearInterval(slow);clearInterval(pulse);clearTimeout(dismiss);
   for (const child of children) child.kill();
 });
@@ -178,7 +283,7 @@ ui.on("resize",draw);
 ui.keyInput.on("keypress",key=>{
   if (key.name==="q" || key.name==="escape") { ui.destroy();return; }
   if (key.name==="c" && !key.ctrl && !key.meta && live && [0,1,4].includes(tab)) {
-    const view=liveOverview(live,audit);
+    const view=currentView(live);
     if (!proposalNeeded(view)) return;
     try { copyPrompt(view); notice="Copied · Paste into your AI chat"; }
     catch { notice="Copy failed · Use room prompt"; }
@@ -188,17 +293,17 @@ ui.keyInput.on("keypress",key=>{
     draw();
     return;
   }
-  if (key.name==="r") { if (tab===4) loadReview();refresh();refresh(true);return; }
+  if (key.name==="r") { journal=undefined;if (tab===4) loadReview();refresh();scan(true);return; }
   if (key.name==="up" || key.name==="k") scroll--;
   if (key.name==="down" || key.name==="j") scroll++;
   if (key.name==="home") scroll=0;
   if (key.name==="end") scroll=limit;
   if (key.name==="tab" || key.name==="left" || key.name==="right" || /^[1-5]$/.test(key.name)) {
     tab=/^[1-5]$/.test(key.name) ? Number(key.name)-1 : (tab+(key.name==="left" || key.shift ? tabs.length-1 : 1))%tabs.length;
-    if (tab===4 && !proposal) loadReview();
+    if (tab===4 && !proposal && !recovery) loadReview();
     if (tab===2) refresh();
     scroll=0;
   }
   draw();
 });
-refresh();refresh(true);
+refresh();scan();

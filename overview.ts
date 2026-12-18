@@ -16,18 +16,40 @@ type Overview = Pick<Audit,"free"|"target"|"reserved"|"gap"|"maximum"|"residual"
   budgets: readonly { name:string; used?:number|null; limit?:number|null }[];
   route?: Audit["route"];
   checking?: boolean;
+  checkingFolders?: boolean;
+  conflicts?: number | null;
+  cloud?: number | null;
+  review?: number;
+  reviewConflicts?: number;
+  count?: number | null;
+  breakdown?: Audit["breakdown"];
+  scanFailed?: boolean;
+  current?: string;
+  transfer?: NonNullable<State["latest"]>["transfer"];
+  lastMove?: { at:string; bytes:number };
+  offDisk?: { count:number; bytes:number };
+  netChange?:number;
 };
 
-type Scan = Pick<Audit,"at"|"eligible"|"cloud"|"fit"|"route"|"budgets">;
-export function liveOverview(s: State, audit?: Scan): Overview {
-  // A finished batch can be newer than the last folder scan. Don't put its files back in the locker.
+type Scan = Pick<Audit,"at"|"eligible"|"cloud"|"fit"|"route"> & Partial<Pick<Audit,"budgets"|"conflicts"|"transfers"|"count"|"breakdown">>;
+export function liveOverview(s: State, audit?: Scan, folders = audit?.budgets): Overview {
+  // A newer run supersedes an older inventory, even before the next full scan.
   const run = s.latest;
   const newer = run && run.target===s.target && audit && Date.parse(run.at)>audit.at && s.mode==="target";
   const pending = run?.outcome === "working" || (newer && run.potential!=null)
     ? run.potential ?? null : audit ? audit.eligible : s.recoverable;
-  const estimate = capacity(s.gap,pending,audit?.cloud ?? null,audit?.fit?.skipped ? audit.fit.recoverable : undefined);
-  return { ...s, ...estimate, activity:activity(s), progress:runProgress(s), route:audit?.route,
-    budgets:audit?.budgets ?? s.budgets, checking:!audit };
+  const estimate = audit?.route === null ? {maximum:0,residual:s.gap,bound:"No archive rule"} :
+    capacity(s.gap,pending,audit?.cloud ?? null,audit?.fit?.skipped ? audit.fit.recoverable : undefined);
+  return { ...s, ...estimate, activity:activity(s,pending), progress:runProgress(s), route:audit?.route,
+    current:run?.current, transfer:run?.transfer,
+    count:newer && run.count!=null ? Math.max(0,run.count-run.completed) : audit?.count,
+    breakdown:audit?.breakdown,
+    reviewConflicts:audit?.transfers?.reviewItems.filter(e=>e.conflict).length,
+    netChange:run?.outcome === "working" ? s.free-run.before : undefined,
+    offDisk:audit?.transfers && {count:audit.transfers.offDisk,bytes:audit.transfers.bytes},
+    lastMove:audit?.transfers?.recent.find(e=>e.event==="released"),
+    cloud:audit?.cloud, conflicts:newer ? run.conflicts : audit?.conflicts, review:audit?.transfers?.review,
+    budgets:folders ?? s.budgets, checking:!audit, checkingFolders:!folders };
 }
 
 export function moving(a: Overview) {
@@ -40,84 +62,183 @@ export function promptAction(width:number, notice?:string): Row {
     "Copy prompt to find more space",blue)];
 }
 
-// This pulse shows direction, not byte progress. The counters come from verified transfers.
-function track(frame: number | undefined): Row {
-  if (frame === undefined) return [p(" → ",muted)];
-  const index = frame % 16;
-  const parts: Row = [p(" ")];
-  for (let i=0; i<12; i++) {
-    const trail = index-i;
-    parts.push(trail === 0 ? p("━",mint) : trail === 1 ? p("━","#459c84") :
-      trail === 2 ? p("━","#305f55") : p("─",line));
+// The wave shows motion only. Only a disk reading can change the free-space count.
+export const waveFrames = 30;
+function track(frame: number | undefined, length:number): Row {
+  if (length<3) return [p(" → ",muted)];
+  if (frame === undefined) return [p("  "),p("─".repeat(length),line),p("→  ",muted)];
+  const head = Math.floor((frame % waveFrames)*(length+6)/waveFrames);
+  const wave = [p("◆",ink,true),p("━",mint),p("━","#54c8ab"),p("━","#409782"),
+    p("─","#357769"),p("─","#2e5c56"),p("─","#264641")];
+  const parts: Row = [p("  ")];
+  for (let i=0; i<length; i++) {
+    const trail = head-i;
+    parts.push(wave[trail] ?? (trail === -1 ? p("›",amber,true) : p("─",line)));
   }
-  return [...parts,p("→ ",mint)];
+  return [...parts,p("→  ",head>=length-1 ? mint : quiet,true)];
 }
 
-const steel = "#536475", border = "#3d4f5f";
-const glow = ["#eeb15c", "#ffcf82", "#fff3c8", "#ffcf82", "#eeb15c"];
-
-function forecast(a: Overview, space:number) {
-  if (!a.gap) return "Target met";
-  if (a.route===null) return "No archive rule";
-  if (a.maximum===null) return a.checking ? "Checking recovery…" : a.bound;
-  if (!a.maximum) return a.bound==="iCloud capacity" ? "No files fit in iCloud" : "No eligible files";
-  if (a.activity==="Blocked") return "Transfers blocked";
-  if (!a.residual) return space>=34 ? "Current rules could reach the goal" : "Goal within reach";
-  const total = fmt(a.free+a.maximum);
-  const long = `Up to ${total} with these rules`;
-  return long.length<=space ? long : `Up to ${total} free`;
+export function transferStage(id:string | undefined, events:Audit["transfers"]["recent"]) {
+  if (!id) return "Moving";
+  switch (events.find(e=>e.id===id)?.event) {
+    case "started": return "Uploading";
+    case "verified": return "Verified";
+    case "moved": return "Freeing space";
+    case "released": return "Released";
+    default: return "Preparing";
+  }
 }
 
-function locker(a: Overview, width:number, frame?:number) {
-  const goal = a.target + a.reserved;
-  const possible = a.route===null ? 0 : a.maximum;
-  const short = a.route===null ? a.gap : a.residual;
-  // Round the two boundaries, never round an unmet goal up to 100%.
-  const slots = (bytes:number) => bytes>=goal ? 100 : Math.min(99,Math.round(100*bytes/goal));
-  const open = slots(a.free);
-  const arrows = slots(a.free+(possible ?? 0))-open;
-  const wide = width>=68;
-  const boxWidth = wide ? 43 : 24;
-  const gutter = width>=80 ? 3 : 2;
-  const room = width-boxWidth-gutter;
-  const unit = goal%1e9===0 ? `${fmt(goal/100)} per slot` : "1% per slot";
-  const measure = (symbol:string, color:string, n:number, label:string, compact:string):Row => {
-    const value=fmt(n).padStart(8);
-    const prefix=symbol+(room>=34 ? "  " : " ");
-    const gap=room>=34 ? "   " : " ";
-    const name=prefix.length+value.length+gap.length+label.length<=room ? label : compact;
-    return [p(prefix,color,true),p(value,symbol==="■" ? ink : color,true),p(gap+name,symbol==="■" ? ink : muted)];
-  };
-  const note = a.gap && a.bound==="iCloud capacity" && possible ? "Limited by iCloud"
-    : a.gap && a.mode==="daily" && possible ? "Daily limit applies" : "";
-  const legend:Row[] = [
-    [p(`Keep ${fmt(a.target)} free`,ink,true)],
-    [p(forecast(a,room),!a.gap ? mint : muted)],
-    a.reserved ? [p(`+ ${fmt(a.reserved)} reserved`,quiet)] : [],
-    measure("□",mint,a.free,"Free now","Free"),
-    possible ? measure("↑",amber,possible,"Eligible for iCloud","Eligible") : [],
-    a.gap ? measure("■",steel,short ?? a.gap,short===null ? "Short now" : "Still needed","Short") : [],
-    note ? [p(note,amber)] : [],
-  ];
-  const grid:Row[]=[[p("╭─ ",border),p(unit,quiet),p(" "+"─".repeat(boxWidth-unit.length-5)+"╮",border)]];
-  const space=wide ? " " : "";
-  for (let start=0;start<100;start+=20) {
-    const inRow=(end:number)=>Math.min(20,Math.max(0,end-start));
-    const empty=inRow(open), end=inRow(open+arrows);
-    const row:Row=[p("│ ",border),p(("□"+space).repeat(empty),mint)];
-    for (let i=empty;i<end;i++) {
-      const delay=Math.round(10*(start+i-open)/Math.max(1,arrows-1));
-      const color=frame===undefined ? amber : glow[frame-delay] ?? "#ce9955";
-      row.push(p("↑"+space,color,true));
+function archiveStatus(a: Overview) {
+  if (moving(a)) return "Active";
+  if (a.activity === "Archiving") return "Rechecking space";
+  if (["Stopped","Paused","Monitor","Daily limit","Target met"].includes(a.activity)) return a.activity;
+  if (a.scanFailed) return "Scan failed · r to retry";
+  if (a.checking) return "Checking Downloads…";
+  if (a.bound === "Inventory unknown") return "Downloads unavailable";
+  if (a.bound === "Quota unknown") return "iCloud quota unknown";
+  if (!a.maximum && a.bound === "iCloud capacity") return "Not enough iCloud space";
+  if (a.activity === "Blocked") return "Needs attention · room status";
+  if (a.gap && a.maximum === 0) return "Idle · No eligible videos";
+  if (a.activity === "Waiting" && a.count) return `${a.count} queued · next check`;
+
+  return a.activity;
+}
+
+function queueRows(a:Overview,width:number):Row[] {
+  const rows:Row[]=[];
+  const add=(text:string,color=muted)=>rows.push([p(clip(text,width),color)]);
+  const b=a.breakdown;
+  if (b && !a.progress && a.count===0) {
+    const total=b.recent+b.offline+b.protectedCount+(a.conflicts ?? 0);
+    const reasons=[`${total} checked`,b.recent && `${b.recent} too recent`,b.offline && `${b.offline} not local`,
+      b.protectedCount && `${b.protectedCount} protected or excluded`].filter(Boolean).join(" · ");
+    if (reasons.length<=width) add(reasons);
+    else for (const reason of reasons.split(" · ")) add(reason);
+    if (b.nextAgeAt && b.nextAgeAt>Date.now()) {
+      const date=new Date(b.nextAgeAt).toLocaleDateString(undefined,{month:"short",day:"numeric"});
+      add(`Next video reaches the age limit ${date}`);
     }
-    row.push(p(("■"+space).repeat(20-end),steel),p(wide ? "│" : " │",border));
+  }
+  const linked = Math.min(a.conflicts ?? 0,a.reviewConflicts ?? 0);
+  if (a.conflicts) {
+    const issue=`${a.conflicts} name conflict${a.conflicts===1 ? "" : "s"} skipped`;
+    add(linked ? `${issue} · review in 3 Activity` : issue,amber);
+  }
+  const other=(a.review ?? 0)-linked;
+  if (other>0) add(`${other} transfer${other===1 ? "" : "s"} to review · 3 Activity`,amber);
+  return rows;
+}
+
+function goalRows(a: Overview, width:number, frame?:number): Row[] {
+  const goal = a.target + a.reserved;
+  const percent = (n:number) => n >= goal ? 100 : Math.min(99,Math.floor(100*n/goal));
+  const free = percent(a.free);
+  const possible = a.route === null ? 0 : a.maximum;
+  const end = percent(a.free + (possible ?? 0));
+  const wide = width>=70;
+  const spacer = wide ? " " : "";
+  const gutter = width>=80 ? 4 : 2;
+  const room = width-(wide ? 43 : 24)-gutter;
+  const steel = "#536475", border = "#3d4f5f";
+  const heading = `${free}% of target`;
+  const gap = a.gap ? `${fmt(a.gap)} to go` : "Goal met";
+  const legend:Row[] = [
+    [p(`□  ${fmt(a.free)} free`,mint,true)],
+    [p(`   ${fmt(a.target)} target`,ink)],
+    [p(`   ${gap}`,a.gap ? ink : mint,true)],
+    a.reserved ? [p(`+ ${fmt(a.reserved)} reserved`,muted)] : [],
+  ];
+  if (possible) {
+    legend.push([p(`↑  ${fmt(possible)} ${room>=30 ? "could be freed" : "possible"}`,amber,true)],
+      [p(`   Up to ${fmt(a.free+possible)} free`,muted)],
+      [p(a.residual ? `   ${fmt(a.residual)} ${room>=26 ? "still needed" : "left"}` : "   Goal within reach",muted)]);
+  } else if (a.offDisk?.count) {
+    legend.push([p(`${fmt(a.offDisk.bytes)} archived`,blue,true)],
+      [p(`${a.offDisk.count} ${a.offDisk.count===1 ? "video" : "videos"} off disk`,muted)]);
+  }
+  const size = wide ? 43 : 24;
+  const grid:Row[] = [[p("╭─ ",border),p(heading,quiet),p(" "+"─".repeat(size-heading.length-5)+"╮",border)]];
+  const glow = ["#c68d42","#f7b453","#ffe3a3","#fff7d5","#ffe3a3","#f7b453","#c68d42"];
+  for (let start=0;start<100;start+=20) {
+    const inRow = (n:number) => Math.min(20,Math.max(0,n-start));
+    const row:Row = [p("│ ",border),p(("□"+spacer).repeat(inRow(free)),mint)];
+    for (let i=inRow(free);i<inRow(end);i++) {
+      const delay = Math.round((waveFrames-glow.length)*(start+i-free)/Math.max(1,end-free-1));
+      const color = frame===undefined ? amber : glow[frame-delay] ?? "#bc853e";
+      row.push(p("↑"+spacer,color,true));
+    }
+    row.push(p(("■"+spacer).repeat(20-inRow(end)),steel),p(wide ? "│" : " │",border));
     grid.push(row);
   }
-  grid.push([p("╰"+"─".repeat(boxWidth-2)+"╯",border)]);
-  return { rows:grid.map((row,i)=>[...row,p(spaces(gutter)),...legend[i]]), inset:boxWidth+gutter };
+  grid.push([p("╰"+"─".repeat(size-2)+"╯",border)]);
+  return grid.map((row,i)=>[...row,p(spaces(gutter)),...(legend[i] ?? []).map(([text,color,strong])=>p(clip(text,room),color,strong))]);
 }
 
-export function overview(a: Overview, width: number, options: { frame?:number; height?:number; interactive?:boolean; notice?:string } = {}) {
+type ViewOptions = {
+  stage?:string; frame?:number; height?:number; interactive?:boolean; notice?:string; recovery?:boolean;
+  last?:{name:string; bytes:number; at:string};
+};
+
+function transferRows(a:Overview,width:number,options:ViewOptions):Row[] {
+  if (a.route===null) return [[p("No archive rule configured",muted)]];
+  const rows:Row[]=[];
+  const active=moving(a);
+  const status=archiveStatus(a);
+  const warning=!a.checking && (a.activity==="Blocked" || a.scanFailed || a.maximum===null || a.bound==="iCloud capacity");
+  const empty=status==="Idle · No eligible videos";
+  const state=active ? "● Active" : empty ? "○ Idle" : `○ ${status}`;
+  const color=active ? mint : warning ? amber : muted;
+  const from=clean(a.route?.from ?? "~/Downloads").replace(/^~\//,"");
+  const to=clean(a.route?.to ?? "iCloud Drive/Room/Downloads");
+  const age=a.route?.age.replace(/^(\d+)d$/,"$1 days").replace(/^(\d+)h$/,"$1 hours");
+  const right=empty ? "No eligible videos" : age ? `Videos older than ${age}` : "";
+  const statusRow=[p(state,color,true),p("   ")];
+  const split=cells(statusRow)+from.length+to.length+8>width;
+  const left=split ? [] : statusRow;
+  const space=width-cells(left)-from.length-to.length-5;
+  const showRight=!split && !!right && space>=right.length+(empty ? 4 : 8);
+  const length=Math.min(20,space-(showRight ? right.length+3 : 0));
+  const route=[...left,p(from),...track(active ? options.frame : undefined,length),p(to)];
+  if (split) rows.push([p(state,color,true),...(empty ? [p(" · No eligible videos",muted)] : [])]);
+  if (showRight) route.push(p(spaces(width-cells(route)-right.length)),p(right,empty ? muted : quiet));
+  rows.push(route);
+  if (empty && !split && !showRight) rows.push([p("No eligible videos",muted)]);
+
+  const fileRow=(label:string,name:string,detail:string,highlight:boolean)=>{
+    const room=width-label.length-detail.length-4;
+    const safe=clean(name);
+    const display=safe.length<=room ? safe : room>8 ? `${safe.slice(0,room-5)}…${safe.slice(-4)}` : clip(safe,room);
+    rows.push([p(`${label}  `,highlight ? amber : quiet,true),p(display,highlight ? ink : muted),
+      p(spaces(width-label.length-2-display.length-detail.length)),p(detail,muted)]);
+  };
+  if (active && options.interactive && a.current) {
+    fileRow(options.stage ?? "Moving",a.current,a.transfer ? fmt(a.transfer.bytes) : "",true);
+  } else if (!a.progress && options.interactive) {
+    const last=options.last ?? a.lastMove;
+    if (last) {
+      const when=new Date(last.at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+      fileRow("Last moved",options.last?.name ?? "",`${fmt(last.bytes)} · ${when}`,false);
+    }
+  }
+  if (a.progress) {
+    const {completed,total,transferred}=a.progress;
+    const count=`${completed} of ${total} videos moved`;
+    const amount=`${fmt(transferred)} verified`;
+    const row=[p(count),p(`  ·  ${amount}`,muted)];
+    if (cells(row)>width) rows.push([p(count)],[p(amount,muted)]);
+    else rows.push(row);
+    if (a.netChange!=null && completed) {
+      const change=`Free space this run  ${a.netChange<0 ? "−" : "+"}${fmt(Math.abs(a.netChange))}`;
+      const delta=p(change,a.netChange>0 ? mint : muted);
+      if (cells(row)+change.length+2<=width) row.push(p(spaces(width-cells(row)-change.length)),delta);
+      else rows.push([delta]);
+    }
+  }
+  return rows;
+}
+
+export function overviewPanels(a: Overview, width: number, options: ViewOptions = {}) {
   const rows: Row[] = [];
   const add = (...parts: Row) => rows.push(parts);
   const pair = (left: Row, right: Row) => {
@@ -125,56 +246,73 @@ export function overview(a: Overview, width: number, options: { frame?:number; h
     else add(...left,p(spaces(width-cells(left)-cells(right))),...right);
   };
   const height=options.height ?? 0;
-  const section = () => {
-    if (height>=26) add();
-    if (options.interactive) add(p("─".repeat(width),line));
-    if (height>=24 || !options.interactive) add();
-  };
+  const divider=()=>add(p("─".repeat(width),line));
   const title = (text:string) => p(text,ink,true);
-  pair([title("Folder budgets")],[p("Monitor only",quiet)]);
-  if (height>=22) add();
-  const label = Math.min(18,Math.max(10,...a.budgets.map(b => b.name.length+2)));
-  for (const b of a.budgets) {
-    const name = clip(clean(b.name),label-1).padEnd(label);
-    if (b.used == null || !b.limit) {
-      pair([p(name)],[p(a.checking ? "Checking…" : "Unavailable",quiet)]);
-      continue;
+  const dock=transferRows(a,width,options);
+  if (options.interactive) dock.unshift([p("─".repeat(width),line)]);
+  // Reserve the route and the full grid before giving space to folder bars.
+  const bodyHeight=height-dock.length-4-Number(height>=22)-Number(height>=32);
+  const top=options.interactive && bodyHeight>=14 ? Math.min(3,a.budgets.length) : 0;
+  function budgets(start:number,end:number) {
+    const subset=a.budgets.slice(start,end);
+    const more=end<a.budgets.length;
+    const note=more ? `${end} of ${a.budgets.length} · ↓ More` : a.checkingFolders ? "Updating usage…" : "Alerts only";
+    pair([title(start ? "More folder budgets" : "Folder budgets")],[p(note,quiet)]);
+    if (bodyHeight>=20 && !start) add();
+    const label = Math.min(width>=72 ? 25 : 16,Math.max(10,...subset.map(b => b.name.length+2)));
+    for (const b of subset) {
+      const name = clip(clean(b.name),label-1).padEnd(label);
+      if (b.used == null || !b.limit) {
+        pair([p(name)],[p(a.checkingFolders ? "Checking…" : "Unavailable",quiet)]);
+        continue;
+      }
+      const ratio = b.used/b.limit;
+      const percent = `${Math.round(100*ratio)}%`;
+      const size = `${fmt(b.used)} / ${fmt(b.limit)}`;
+      const color = ratio>1 ? red : ratio>=.8 ? amber : blue;
+      const length = Math.max(0,width-label-31);
+      const filled = Math.min(length,Math.round(length*ratio));
+      const bar = length>=8 ? [p("━".repeat(filled),color),p("─".repeat(length-filled),line)] : [];
+      pair([p(name),...bar],[p(size,muted),p(percent.padStart(7),color,true)]);
     }
-    const ratio = b.used/b.limit;
-    const percent = `${Math.round(100*ratio)}%`;
-    const size = `${fmt(b.used)} / ${fmt(b.limit)}`;
-    const color = ratio>1 ? red : ratio>=.8 ? amber : blue;
-    const length = Math.max(0,width-label-31);
-    const filled = Math.min(length,Math.round(length*ratio));
-    const bar = length>=8 ? [p("━".repeat(filled),color),p("─".repeat(length-filled),line)] : [];
-    pair([p(name),...bar],[p(size,muted),p(percent.padStart(7),color,true)]);
+    if (!subset.length) add(p(a.checkingFolders ? "Checking folders…" : "No budgets configured",quiet));
   }
-  if (!a.budgets.length) add(p(a.checking ? "Checking folders…" : "No budgets configured",quiet));
+  if (top) {
+    budgets(0,top);
+    if (bodyHeight>=18) add();
+    divider();
+    if (bodyHeight>=17) add();
+  }
+  rows.push(...goalRows(a,width,moving(a) ? options.frame : undefined));
+  if (bodyHeight>=17) add();
+  if (a.route !== null) {
+    if (a.route) {
+      const age = a.route.age.replace(/^(\d+)d$/,"$1 days").replace(/^(\d+)h$/,"$1 hours");
+      const rule = `Unpinned videos older than ${age}`;
+      const quota = a.cloud == null ? "iCloud quota unknown" : `${fmt(a.cloud)} free in iCloud`;
+      pair([p(rule,muted)],[p(quota,muted)]);
+    }
+    rows.push(...queueRows(a,width));
+    if (a.mode==="target" && a.activity==="Idle" && !a.checking && !a.scanFailed)
+      add(p("Auto-archive on · checks every 5 minutes",blue));
+    if (a.gap && a.mode === "daily" && a.maximum) add(p("Daily limit applies",amber));
+  }
+  if (options.notice || (!a.checking && proposalNeeded(a))) {
+    if (options.interactive && options.recovery) add(p("[5] Review recovery batches · manual only",blue,true));
+    if (options.interactive) add(...promptAction(width,options.notice));
+    else add(p("Find more space: room prompt --copy",blue));
+  }
+  if (!options.interactive) rows.push(...dock);
+  if (!top || top<a.budgets.length) {
+    if (options.interactive) divider(); else add();
+    budgets(top,a.budgets.length);
+  }
+  return {rows,dock:options.interactive ? dock : []};
+}
 
-  section();
-  const active = moving(a);
-  const frame = active ? options.frame : undefined;
-  const view = locker(a,width,frame);
-  rows.push(...view.rows);
-  if (options.notice || proposalNeeded(a)) {
-    if (options.interactive) {
-      const inset=width-view.inset>=34 ? view.inset : 0;
-      add(p(spaces(inset)),...promptAction(width-inset,options.notice));
-    } else add(p("Find more space and draft new rules: room prompt --copy",blue));
-  }
-
-  section();
-  const status = active ? "Active" : a.activity === "Archiving" ? "Rechecking space" : a.activity;
-  const route: Row = a.route === null ? [] : [p("Downloads"),...track(frame),p("iCloud")];
-  const age = a.route?.age.replace(/^(\d+)d$/,"$1 days").replace(/^(\d+)h$/,"$1 hours");
-  const left = [p(`● ${status}   `,active ? mint : muted,true),...route];
-  if (age && (width>=72 || !options.interactive)) pair(left,[p(`Videos older than ${age}`,quiet)]);
-  else add(...left);
-  if (a.progress) {
-    const {completed,total,transferred} = a.progress;
-    add(p(`${completed} of ${total} videos moved`,ink),p(`  ·  ${fmt(transferred)}`,muted));
-  }
-  return rows;
+export function overview(a:Overview,width:number,options:ViewOptions={}) {
+  const {rows,dock}=overviewPanels(a,width,options);
+  return [...rows,...dock];
 }
 
 export function proposalNeeded(a: Overview) {
@@ -194,12 +332,12 @@ export function ruleRows(a: Overview, audit: Audit | undefined, width:number, no
   if (!audit) { note("Checking rules…"); return rows; }
   const {route,transfers} = audit;
   if (route) {
-    pair("Archive old videos",a.activity,a.activity==="Archiving" ? mint : amber);
+    pair("Archive old videos",archiveStatus(a),a.activity==="Archiving" ? mint : amber);
     note(`${route.from} → ${route.to}`);
     note(`${route.files.join("  ")}  ·  older than ${route.age}  ·  skip pinned`,blue);
     note(`${audit.count ?? "?"} eligible · ${fmt(audit.eligible)} · ${fmt(audit.cloud)} left in iCloud`);
     if (audit.fit?.skipped) note(`${audit.fit.skipped} files exceed remaining quota`,amber);
-    if (transfers.review) note(`${transfers.review} transfers need review`,amber);
+    rows.push(...queueRows(a,width));
     if (transfers.local) note(`${transfers.local} archived files are back on this Mac`);
   } else note("No live archive rule",amber);
   if (audit.budgets.length) rows.push([], [p("─".repeat(width),line)], []);
@@ -216,5 +354,5 @@ export function ruleRows(a: Overview, audit: Audit | undefined, width:number, no
 }
 
 export function printOverview(a: Audit) {
-  return overview(a,72).map(row=>row.map(([text])=>text).join("").trimEnd()).join("\n");
+  return overview({...a,review:a.transfers.review,reviewConflicts:a.transfers.reviewItems.filter(e=>e.conflict).length},72).map(row=>row.map(([text])=>text).join("").trimEnd()).join("\n");
 }

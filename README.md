@@ -8,7 +8,7 @@
 **Paste this into your agent CLI to get started:**
 
 ```text
-Set up https://github.com/different-ai/room/tree/config on my Mac.
+Set up https://github.com/different-ai/room/tree/main on my Mac.
 Follow AGENTS.md. Aim for 100 GB free and tailor the folder budgets
 to this Mac. Show me a read-only plan. Ask before moving files or
 starting a background service.
@@ -33,7 +33,7 @@ opt-in transfer. [Screenshot](docs/make-room.png) · [Live transfer GIF](docs/ma
 On macOS with Node.js 24.2+ and pnpm:
 
 ```sh
-git clone --branch config https://github.com/different-ai/room.git ~/room
+git clone --branch main https://github.com/different-ai/room.git ~/room
 cd ~/room
 node cli.ts init
 node cli.ts plan
@@ -103,26 +103,60 @@ and exits. Run it in macOS Terminal for keyboard controls and live updates.
 
 | Key | View |
 | --- | --- |
-| `1` | Folder budgets, the Make Room locker and the current transfer. |
+| `1` | Free-space goal, archive status and folder budgets. |
 | `2` | Rule coverage, remaining iCloud capacity and folders that can only be scanned in the foreground. |
 | `3` | Recent transfer events and move IDs, without filenames. |
 | `4` | The active TypeScript config. |
-| `5` | Run [the separate proposal](examples/next.run.ts) as a read-only scan. It can take a minute to measure large folders. |
+| `5` | Review the private recovery plan, or [the sample proposal](examples/next.run.ts) if none is configured. Large scans can take a minute. |
 
-The **Make Room** locker divides the free-space goal (including any job
-reservations) into 100 slots. At 100 GB, each slot is 1 GB. `□` is free now,
-`↑` is space the current rule could recover, and `■` is the remaining gap.
-If the estimate is unavailable, the solid squares show the current gap.
-Slots are rounded; the numbers beside them show the measured amounts.
-Only a new free-space reading can open a slot. An upload alone doesn't count.
+The grid shows progress toward your free-space target, including job reservations.
+Green squares are free space, amber arrows show what the rule could free, and
+gray squares show the rest. Only a new disk reading advances the free count.
+Archived bytes measure files off disk, not the net change in free space. “No eligible videos” means the
+Downloads rule has nothing to move. The idle view counts recent videos, non-local files and other exclusions,
+and shows when the next video reaches the age threshold. Opening it can reset
+that date. Activity lists unresolved transfers even outside the recent log.
+A name conflict on an unfinished transfer is one review item, not two.
+The archive and folder checks run independently, so large folders don't delay
+the iCloud result. Budget alerts never authorize cleanup.
 
 Use Tab or left/right to switch views, up/down to scroll, `r` to refresh and
-`q` to quit. The dashboard samples free space and progress every three seconds.
-It audits the archive and folders at startup and every five minutes. The Review
+`q` to quit. The dashboard watches transfer events and checks free space every second.
+It checks the archive and folders at startup and every five minutes. Recent
+background folder readings are reused for up to five minutes. Press `r` for
+a fresh scan. The Review
 scan runs only when first opened or refreshed. Exiting the view leaves the
-LaunchAgent running. The amber arrows and transfer line pulse only during an
-active transfer. The count advances after verification and eviction. Set
-`ROOM_REDUCE_MOTION=1` to keep both indicators still.
+LaunchAgent running. The bottom of Overview keeps the transfer route visible
+as you scroll. During a transfer it shows the filename, size, stage, verified
+bytes and measured change in free space. The wave travels from Downloads to
+the destination folder in iCloud; it shows direction, not upload percentage.
+Only verified, evicted files advance the count. When idle, the interactive
+view labels the last completed file and time. The dashboard snapshot omits filenames. Set
+`ROOM_REDUCE_MOTION=1` to keep the indicator still.
+
+For faster inventory and transfers, run `node native.ts` in the checkout once.
+This builds the Swift helper locally. Room falls back to the Swift interpreter
+if the source changes; rerun the build to use the new native binary.
+
+### Review recovery batches
+
+`room recovery` and tab **5** use a separate, Git-ignored `recovery.local.ts`.
+Export a named `recovery` object of type `Recovery` from `./recovery.ts`, or
+re-export it from a trusted proposal. Like the live config, this is executable
+TypeScript. Only the foreground review loads it. The metadata scanner uses
+macOS `/usr/bin/python3` (3.9+) and `lsof`.
+
+`room recovery --json` gives counts, exclusions, private bytes and a forecast
+without paths. `room recovery --list <batch>` shows eligible items by size.
+`room recovery --reveal <batch> 1` selects the current largest in Finder;
+omit the rank for a single-folder batch. Every command rescans, so ranks can
+change. No command in this review uploads or removes anything.
+
+The review counts only private APFS storage. It checks complete packages,
+reserves iCloud space across all proposed uploads, and excludes cloud batches
+when quota is unknown. The forecast assumes every selected item can be
+released after review. The live service still reads only the active archive
+rule. Check free space after each approved batch and stop at the target.
 
 When the current rules fall short, press `c` on Overview, Rules or Review.
 Paste the prompt into a local AI chat to find more space and draft a separate

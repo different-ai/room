@@ -6,6 +6,7 @@ export const contentWidth = (width:number) => Math.min(width - (width < 80 ? 4 :
 
 export function layout(rows:Row[], view:{
   width:number; height:number; tab:number; scroll:number; refresh:string; error?:boolean;
+  dock?:Row[];
 }) {
   const {width,height,tab,refresh} = view;
   const w=contentWidth(width), small=w<72, inset=Math.floor((width-w)/2);
@@ -19,11 +20,13 @@ export function layout(rows:Row[], view:{
   });
   header.push(small ? nav : pair([p("◢","#fb782d"),p("◤",amber),p(" ROOM",ink,true)],nav),rule);
   if (height>=22) header.push([]);
-  const room = height-header.length-2;
+  const dock = view.dock ?? [];
+  const room = Math.max(1,height-header.length-2-dock.length);
   const limit = Math.max(0,rows.length-room);
   const scroll = Math.max(0,Math.min(view.scroll,limit));
   const shown = [...header,...rows.slice(scroll,scroll+room)];
-  while (shown.length < height-2) shown.push([]);
+  while (shown.length < height-2-dock.length) shown.push([]);
+  shown.push(...dock);
   const keys = `${limit ? "↑↓ Scroll   " : ""}r Refresh   q Quit`;
   shown.push(rule,pair([p(keys,muted)],[p(clip(refresh,Math.max(1,w-keys.length-1)),view.error ? red : quiet)]));
   const chunks: TextChunk[] = [];

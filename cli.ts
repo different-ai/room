@@ -24,6 +24,9 @@ const usage = `Room  /  Storage as code
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
   room audit                  Check cloud capacity, transfer evidence and rule coverage
   room config                 Show the active TypeScript config
+  room recovery               Review private recovery batches and forecast free space
+  room recovery --list <batch>        List eligible paths, largest first
+  room recovery --reveal <batch> [rank]   Select candidates in Finder
   room start                  Monitor at login and every five minutes
   room start --until-target   Archive eligible Downloads videos to iCloud until target
   room start --auto           Limited mode: one batch up to 1 GB per 24 hours
@@ -89,6 +92,7 @@ try {
     options: { auto: { type: "boolean" }, "until-target": { type: "boolean" }, "dry-run": { type: "boolean" },
       all: { type: "boolean" }, downloads: { type: "boolean" }, id: { type: "string" }, macbook: { type: "boolean" },
       copy: { type: "boolean" }, "keep-free": { type: "string" },
+      list: { type:"string" }, reveal: { type:"string" },
       json: { type: "boolean" }, details: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   machine = !!values.json;
@@ -98,6 +102,19 @@ try {
       throw new Error("Unexpected arguments. See room --help.");
   }
   if (values.help) console.log(usage);
+  else if (cmd === "recovery") {
+    const { reviewLocal } = await import("./recovery.ts");
+    if (values.list !== undefined) {
+      expect(1,"list");
+      await reviewLocal(["--list",values.list]);
+    } else if (values.reveal !== undefined) {
+      expect(arg===undefined ? 1 : 2,"reveal");
+      await reviewLocal(["--reveal",values.reveal,...positionals.slice(1)]);
+    } else {
+      expect(1,"json");
+      await reviewLocal(machine ? ["--json"] : []);
+    }
+  }
   else if (cmd === "setup") {
     expect(1,"copy");
     if (values.copy) {
@@ -135,7 +152,7 @@ try {
   else if (cmd === "audit" || cmd === "tui") {
     if (cmd === "audit") expect(1,"json");
     else expect(1);
-    const result = audit();
+    const result = audit(cmd === "tui");
     console.log(machine ? JSON.stringify(result) : cmd === "tui" ? printOverview(result) : printAudit(result));
   }
   else if (cmd === "config") {

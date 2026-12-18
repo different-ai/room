@@ -17,8 +17,8 @@ const loaded = () => spawnSync("/bin/launchctl", ["print", `${domain}/${label}`]
 const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 export const describe = (mode: Mode) => ({ monitor: "Monitor only", daily: "Automatic · up to 1 GB per 24 hours",
   target: "Automatic · until target or out of eligible files" })[mode];
-export function mode(): Mode {
-  if (!existsSync(plist) || !loaded()) return "monitor";
+export function mode(active = loaded()): Mode {
+  if (!existsSync(plist) || !active) return "monitor";
   const text = read(plist);
   if (text.includes("<string>--until-target</string>")) return "target";
   return text.includes("<string>--auto</string>") ? "daily" : "monitor";
@@ -26,8 +26,12 @@ export function mode(): Mode {
 
 function budget(name: string) {
   try {
-    const row = plan({ ...policy.stack, resources: policy.stack.resources.filter(r => r.kind === "budget" && r.name === name) }).rows[0];
-    if (row?.kind === "budget") return { name, used: row.used, limit: row.limit, over: row.over };
+    const rule = policy.stack.resources.find(r => r.kind === "budget" && r.name === name);
+    if (rule?.kind === "budget") {
+      const row = plan({ ...policy.stack, resources:[rule] }).rows[0];
+      if (row.kind === "budget") return { name, used: row.used, limit: row.limit, over: row.over,
+        matched: row.items.length, source: JSON.stringify(rule.from), measuredAt: Date.now() };
+    }
   } catch (error) {
     if (String(error).includes("Operation not permitted")) return { name, error: "access denied" };
   }
@@ -35,9 +39,9 @@ function budget(name: string) {
 }
 export function check(setting: Mode) {
   init();
+  run(setting, policy.keepFree, { automatic: true });
   const rows = policy.stack.resources.filter(r => r.kind === "budget").map(r => budget(r.name));
   save(budgets, JSON.stringify(rows));
-  run(setting, policy.keepFree, { automatic: true });
 }
 export function headroom(available: number, target: number, held: number, possible?: number) {
   const gap = Math.max(0, target + held - available);
@@ -76,7 +80,7 @@ export function render(s: Snapshot, includeSummary = true) {
   return lines.join("\n");
 }
 export function inspect(brief: boolean) {
-  const setting = mode(), active = loaded(), latest = snapshot(), until = paused();
+  const active = loaded(), setting = mode(active), latest = snapshot(), until = paused();
   const available = free(), held = reserved();
   const rows: ReturnType<typeof budget>[] = existsSync(budgets) ? JSON.parse(read(budgets)) : [];
   const next = setting === "daily" ? nextBatch() : 0;
@@ -97,14 +101,25 @@ export function status(json: boolean, brief: boolean) {
   const space = data, possible = data.recoverable ?? undefined;
   const label = active ? describe(setting) : "Stopped";
   const lines = summary(available,policy.keepFree,held,possible);
+  const route=policy.downloads;
+  const moving=latest?.outcome==="working" && latest.current && latest.transfer;
+  if (moving || route) {
+    const from=route?.from ?? "~/Downloads", to=route?.to ?? "iCloud Drive/Room/Downloads";
+    const state=moving ? "● Active" : !active ? "○ Stopped" : until ? "○ Paused" :
+      setting==="monitor" ? "○ Monitor" : latest?.outcome==="working" ? "○ Rechecking" :
+      latest?.outcome==="blocked" ? "○ Needs attention" : possible && space.gap ? "○ Waiting" : "○ Idle";
+    lines.push(`${state}   ${from} → ${to}`);
+    if (moving && brief && process.stdout.isTTY) lines.push(`${JSON.stringify(latest.current)} · ${gb(moving.bytes)}`);
+  }
   if (brief) {
-    if (!active) lines.push("Stopped");
+    if (moving) lines.push(`${latest.completed} of ${latest.count} videos moved · ${gb(latest.transferred)} verified`);
+    else if (!active) { if (!route) lines.push("Stopped"); }
     else if (until) lines.push(`Paused until ${new Date(until).toLocaleString()}`);
     else if (latest?.outcome === "working")
       lines.push(`Archiving to iCloud · ${latest.completed}/${latest.count} videos verified and off disk`);
     else if (!space.gap) lines.push("Monitoring");
     else if (!latest || latest.target !== policy.keepFree || latest.outcome === "ready") lines.push(label);
-    else lines.push(latest.note);
+    else if (!(possible===0 && latest.note==="No eligible Downloads videos.")) lines.push(latest.note);
     return lines.join("\n");
   }
   lines.push("",`${label}${active ? " · checks every 5 min" : ""}`);
