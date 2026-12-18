@@ -6,19 +6,22 @@ import { homedir } from "node:os";
 import { swiftSource, nativePath } from "./native.ts";
 import { randomUUID } from "node:crypto";
 import policy from "./config.ts";
-import { duration } from "./room.ts";
+import { bytes, duration } from "./room.ts";
+import { plan as measure } from "./plan.ts";
+import { folders, location, type BudgetRoute, type Folder } from "./actions.ts";
 import { file, free, gb, hash, init, lock, read, reserved, save } from "./storage.ts";
 
 export type Mode = "monitor" | "daily" | "target";
-export type Item = { name: string; bytes: number; allocated: number; lastUsed: number; identity: string; conflict: boolean };
-export type Event = { at: string; id: string; event: string; name: string; bytes: number; hash?: string };
-const downloads = join(homedir(), "Downloads");
-const archive = join(homedir(), "Library/Mobile Documents/com~apple~CloudDocs/Room/Downloads");
+export type Item = { name: string; bytes: number; allocated: number; lastUsed: number; identity: string; conflict: boolean; folder?:Folder };
+export type Event = { at: string; id: string; event: string; name: string; bytes: number; hash?: string; folder?:Folder };
+const source = (folder:Folder="Downloads") => join(homedir(),folder);
+export const destination = (folder:Folder="Downloads") => join(homedir(), "Library/Mobile Documents/com~apple~CloudDocs/Room",folder);
+const downloads = source(), archive = destination();
 const day = 86400000;
 const lastBatch = file("last-batch");
 const pausePath = file("paused-until");
 const progress = file("progress.json");
-const pinPath = (name: string) => file("pins/" + hash(name));
+const pinPath = (name: string,folder:Folder="Downloads") => file("pins/" + hash(folder==="Downloads" ? name : `${folder}/${name}`));
 const valid = (name: string) => basename(name) === name && !name.startsWith(".") && !name.includes("\0") && /\.(mov|mp4)$/i.test(name);
 const metrics = (target: number) => {
   const available = free(), held = reserved();
@@ -44,25 +47,26 @@ export function pause(ms: number) {
   save(pausePath, String(until));
   return `Paused until ${new Date(until).toLocaleString()}. Any current file will finish first.`;
 }
-function protect(name: string) {
+function protect(name: string,folder?:Folder) {
   mkdirSync(file("pins"), { recursive: true, mode: 0o700 });
-  save(pinPath(name), name);
+  save(pinPath(name,folder), name);
 }
 export function pin(path: string, remove = false) {
   const full = resolve(path);
-  if (dirname(full) !== downloads || !valid(basename(full))) throw new Error("Use a direct Downloads video path.");
-  if (remove) rmSync(pinPath(basename(full)), { force: true });
+  const folder=folders.find(f=>dirname(full)===source(f));
+  if (!folder || !valid(basename(full))) throw new Error("Use a direct Downloads, Movies or Desktop video path.");
+  if (remove) rmSync(pinPath(basename(full),folder), { force: true });
   else {
     if (!lstatSync(full).isFile()) throw new Error("Choose a regular file");
-    protect(basename(full));
+    protect(basename(full),folder);
   }
   return `${remove ? "Unpinned" : "Pinned"} ${JSON.stringify(full)}`;
 }
 
-function native(action: string, payload: object = {}, fd?: number) {
+function native(action: string, payload: object = {}, fd?: number,folder:Folder="Downloads") {
   const binary = nativePath();
   const compiled = existsSync(binary);
-  const r = spawnSync(compiled ? binary : "/usr/bin/swift", compiled ? [action] : [swiftSource, action], {
+  const r = spawnSync(compiled ? binary : "/usr/bin/swift", [...(compiled ? [] : [swiftSource]),action,folder], {
     input: JSON.stringify(payload), encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
     stdio: fd === undefined ? "pipe" : ["pipe", "pipe", "pipe", fd],
   });
@@ -84,21 +88,65 @@ export function select(files: Item[], daily: boolean) {
     potential: ordered.reduce((sum, f) => sum + Math.min(f.allocated, f.bytes), 0),
     id: hash(JSON.stringify(items)).slice(0, 20) };
 }
-function inventory() {
-  const rule = policy.downloads;
+function inventory(route?:BudgetRoute) {
+  const rule = route ?? policy.downloads;
   if (!rule) return [];
   const min = Math.max(30 * day, duration(rule.olderThan));
   const now = Date.now();
-  const files: Item[] = JSON.parse(native("inventory"));
+  const files: Item[] = JSON.parse(native("inventory",{},undefined,route?.folder));
   return files.filter(f => {
     const age = now - f.lastUsed * 1000;
-    return valid(f.name) && policy.patterns.some(p => f.name.toLowerCase().endsWith(p.slice(1))) &&
+    return valid(f.name) && (route?.files ?? policy.patterns).some(p => f.name.toLowerCase().endsWith(p.slice(1))) &&
+      (!route || f.allocated>=route.minimum) &&
       age > min && !rule.skip?.({ name: f.name, ageDays: age / day, pinned: false });
-  });
+  }).map(f=>route ? {...f,folder:route.folder} : f);
 }
 
 export function preview(daily = true) {
   return select(inventory(),daily);
+}
+
+function overage(route:BudgetRoute) {
+  const row=measure({name:route.budget.name,resources:[route.budget]},Date.now(),performance.now()+15_000).rows[0];
+  if (row.kind!=="budget" || !row.items.length) throw new Error("Budget unavailable");
+  return Math.max(0,row.used-bytes(route.budget.limit));
+}
+export function untilLimit(items:Item[],over:number) {
+  const selected:Item[]=[];
+  for (const item of items) {
+    if (over<=0) break;
+    selected.push(item);
+    over-=item.allocated;
+  }
+  return selected;
+}
+export function budgetQueue(route:BudgetRoute) {
+  const over=overage(route);
+  const candidates=over ? inventory(route) : [];
+  const result=select(candidates,false);
+  const items=untilLimit(result.items,over);
+  return {over,items,conflicts:result.conflicts,
+    potential:items.reduce((n,item)=>n+item.allocated,0)};
+}
+export function automaticRoutes() {
+  return policy.routes.filter(r=>r.mode==="automatic");
+}
+
+// Manual plan IDs and the daily limit are scoped exclusively to Downloads.
+export function targetQueue(primary:ReturnType<typeof select>) {
+  const items=[...primary.items];
+  let conflicts=primary.conflicts;
+  const unavailable:string[]=[];
+  for (const route of automaticRoutes()) {
+    try {
+      const next=budgetQueue(route);
+      items.push(...next.items);
+      conflicts+=next.conflicts;
+    } catch { unavailable.push(route.folder); }
+  }
+  return {items,conflicts,count:items.length,unavailable,
+    bytes:items.reduce((sum,item)=>sum+item.bytes,0),
+    potential:items.reduce((sum,item)=>sum+Math.min(item.allocated,item.bytes),0)};
 }
 
 // Only native inventory can admit a file. These extra metadata checks explain exclusions.
@@ -143,11 +191,11 @@ export function history(): Event[] {
   const latest = new Map(all.map(row => [row.id,row]));
   for (const line of lines(file("events.jsonl"))) {
     const row: Event = JSON.parse(line);
-    if (!valid(row.name)) throw new Error("Invalid journal entry");
+    if (!valid(row.name) || (row.folder!==undefined && !folders.includes(row.folder))) throw new Error("Invalid journal entry");
     latest.set(row.id,row);
   }
   return [...latest.values()].reverse().map(e => {
-    if (e.event === "verified" && !existsSync(join(downloads, e.name)) && existsSync(join(archive,e.name)))
+    if (e.event === "verified" && !existsSync(join(source(e.folder), e.name)) && existsSync(join(destination(e.folder),e.name)))
       return { ...e, event: "recoverable" };
     return e;
   });
@@ -156,11 +204,11 @@ export function restore(key: string) {
   return lock("lock", fd => {
     const row = history().find(e => ["moved","released","recoverable"].includes(e.event) && (key === "last" || e.id === key));
     if (!row || !valid(row.name)) throw new Error("No matching move. See room history.");
-    if (existsSync(join(downloads, row.name))) throw new Error("Downloads already contains that name.");
+    if (existsSync(join(source(row.folder), row.name))) throw new Error("Original folder already contains that name.");
     if (free() - reserved() < row.bytes) throw new Error("Not enough free space to restore");
-    protect(row.name);
-    native("restore", { ...row, item: { ...row, identity: "", conflict: false, lastUsed: 0, allocated: 0 } }, fd);
-    return `Restored and pinned ~/Downloads/${JSON.stringify(row.name)}. The cloud copy is still available.`;
+    protect(row.name,row.folder);
+    native("restore", { ...row, item: { ...row, identity: "", conflict: false, lastUsed: 0, allocated: 0 } }, fd,row.folder);
+    return `Restored and pinned ${location(row.folder).from}/${JSON.stringify(row.name)}. The cloud copy is still available.`;
   });
 }
 
@@ -168,7 +216,8 @@ export type Snapshot = ReturnType<typeof metrics> & {
   at: string; outcome: "ready" | "working" | "idle" | "blocked" | "permission_needed" | "paused" | "preview";
   note: string; before: number; completed: number; transferred: number; released: number;
   potential?: number; conflicts?: number; count?: number; current?: string; pid?: number;
-  transfer?: { id: string; bytes: number };
+  transfer?: { id: string; bytes: number; folder?:Folder };
+  multiple?:boolean;
 };
 export function snapshot(): Snapshot | undefined {
   if (!existsSync(progress)) return;
@@ -210,9 +259,12 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
     out.pid = process.pid;
     let dailyStarted = false;
     try {
-      const plan = preview(manual || mode === "daily");
+      const primary = preview(manual || mode === "daily");
+      const multiple=!manual && mode==="target" && automaticRoutes().length>0;
+      const plan = multiple ? targetQueue(primary) : {...primary,unavailable:[]};
+      if (multiple) out.multiple=true;
       Object.assign(out, { count: plan.count, potential: plan.potential, conflicts: plan.conflicts });
-      if (manual && options.id !== plan.id) return report("blocked","Plan changed. Review room plan --downloads again.");
+      if (manual && options.id !== primary.id) return report("blocked","Plan changed. Review room plan --downloads again.");
       if (options.dry) return report("preview","Read-only estimate");
       const next = mode === "daily" ? nextBatch() : 0;
       const action = decide(mode, manual ? 1 : metrics(target).gap, paused(), next, Date.now());
@@ -220,7 +272,8 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
       if (action === "paused") return report("paused",`Paused until ${new Date(paused()).toLocaleString()}`);
       if (action === "permission_needed") return report("permission_needed","Monitor only. Review room plan --downloads.");
       if (action === "daily_limit") return report("blocked",`Next daily batch after ${new Date(next).toLocaleString()}`);
-      if (!plan.count) return report(options.automatic ? "idle" : "blocked","No eligible Downloads videos.");
+      if (!plan.count && plan.unavailable.length) return report("blocked",`Cannot check: ${plan.unavailable.join(", ")}`);
+      if (!plan.count) return report(options.automatic ? "idle" : "blocked",multiple ? "No eligible videos in active routes." : "No eligible Downloads videos.");
       if (!manual && !options.automatic && Math.min(plan.bytes,plan.potential) < out.gap)
         return report("blocked","Requested space exceeds eligible files. No files moved.");
       let capacity = quota();
@@ -231,17 +284,27 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
         return report("blocked","Files that fit in iCloud cannot meet the target. No files moved.");
       let checkedAt = Date.now();
       let tooLarge = 0;
+      const satisfied=new Set<Folder>();
       for (const item of plan.items) {
         if (paused()) return report("paused","Paused between files");
         if (!manual && !metrics(target).gap) break;
-        if (existsSync(pinPath(item.name))) continue;
+        if (existsSync(pinPath(item.name,item.folder))) continue;
+        if (item.folder) {
+          const route=automaticRoutes().find(r=>r.folder===item.folder);
+          if (!route || satisfied.has(item.folder) || !overage(route)) {
+            satisfied.add(item.folder);
+            out.potential=Math.max(0,(out.potential ?? 0)-item.allocated);
+            continue;
+          }
+          if (!metrics(target).gap) break;
+        }
         if (Date.now() - checkedAt > 60_000) {
           const remaining = quota();
           if (remaining === null) return report("blocked","Unknown iCloud capacity");
           capacity = Math.min(capacity,remaining);
           checkedAt = Date.now();
         }
-        if (capacity < item.bytes) {
+        if (capacity < item.bytes+(item.folder ? 10e9 : 0)) {
           if (manual) return report("blocked","Insufficient iCloud space");
           tooLarge++;
           continue;
@@ -252,9 +315,9 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
         }
         const id = randomUUID().slice(0, 13);
         out.current = item.name;
-        out.transfer = { id, bytes:item.bytes };
-        report("working",`Uploading ${gb(item.bytes)} to iCloud Drive/Room/Downloads`);
-        try { native("move", { item, id }, fd); }
+        out.transfer = { id, bytes:item.bytes, folder:item.folder };
+        report("working",`Uploading ${gb(item.bytes)} to ${location(item.folder).to}`);
+        try { native("move", { item, id }, fd,item.folder); }
         catch (e) {
           if (String(e).includes("Stopped: File in use")) {
             delete out.current;
@@ -279,7 +342,9 @@ export function run(mode: Mode, target: number, options: { automatic?: boolean; 
       }
       if (manual) return out.completed === plan.count ? report("ready","Reviewed batch complete") : report("blocked","Some files are busy or pinned");
       if (!metrics(target).gap) return report("ready","Target met");
+      if (plan.unavailable.length) return report("blocked",`Cannot check: ${plan.unavailable.join(", ")}`);
       if (tooLarge) return report("blocked",`${tooLarge} files did not fit the remaining iCloud quota.`);
+      if (satisfied.size) return report("idle",`Back within budget: ${[...satisfied].join(", ")}.`);
       if (options.automatic && mode === "target") return report("idle",
         out.completed === plan.count ? "No more eligible videos." : "Remaining videos are busy or pinned.");
       return report("blocked",mode === "daily" ? "Daily batch finished; target not met." : "No more eligible videos. Review room plan --macbook.");

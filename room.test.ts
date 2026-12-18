@@ -9,7 +9,7 @@ import policy from "./examples/studio.ts";
 import { headroom } from "./service.ts";
 import simple from "./simple.ts";
 import { room, Room as Live } from "./policy.ts";
-import { decide, legacy, select, type Item } from "./engine.ts";
+import { decide, legacy, select, untilLimit, type Item } from "./engine.ts";
 import { capacity, fitQuota } from "./quota.ts";
 import { discoveryPlan, project, reviewRecovery, type Recovery } from "./recovery.ts";
 import { growth, sample } from "./growth.ts";
@@ -133,6 +133,90 @@ test("live stacks bind the disk and iCloud references, and reject unsupported tr
     const vault = yield* Apple.iCloud("Vault",{folder:"Room/Downloads"});
     yield* disk.archive("Clips",{from:Local.files(["~/Downloads"],["*.mov"]),to:{...vault},after:"30d"});
   }), /Declare the destination/);
+});
+
+test("a budget archive is bounded by source, type, age, private storage and quota",()=>{
+  function build(path:string,mode="review",after="30d",pattern="*.mov") {
+    return Live.run("Test",function*(){
+      const disk=yield* Local.Disk("Home",{keepFree:"100 GB"});
+      yield* disk.budget("Clips",{path,limit:"15 GB",onOver:{
+        kind:"archive",mode:mode as "review",after:after as "30d",files:[pattern as "*.mov"],minimum:"50 MB",
+      }});
+    });
+  }
+  for (const path of ["~/Downloads","~/Desktop/*","~/Desktop/Other","~/Library","/tmp"])
+    assert.throws(()=>build(path),/Budget archives/);
+  assert.throws(()=>build("~/Desktop","auto"),/Budget archives/);
+  assert.throws(()=>build("~/Desktop","automatic","29d"),/Budget archives/);
+  assert.throws(()=>build("~/Desktop","automatic","30d","*"),/Budget archives/);
+  const [route]=build("~/Movies").routes;
+  assert.equal(route.mode,"review");
+  assert.equal(route.to,"iCloud Drive/Room/Movies");
+  assert.equal(route.minimum,50e6);
+  const files:Item[]=[1,2,3].map(i=>({folder:"Movies",name:`${i}.mov`,bytes:2e9,allocated:1e9,lastUsed:i,identity:`id-${i}`,conflict:false}));
+  assert.equal(untilLimit(files,0).length,0);
+  assert.equal(untilLimit(files,1.1e9).length,2);
+  assert.deepEqual(fitQuota(files,13e9),{recoverable:1e9,skipped:2});
+});
+
+test("a target check uses only opted-in over-budget folders and restores to the journaled source",t=>{
+  const home=mkdtempSync(join(tmpdir(),"room-routes-"));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const cwd=join(home,"checkout");
+  mkdirSync(cwd);
+  for (const name of ["room.ts","policy.ts","actions.ts","config.ts","engine.ts","storage.ts","plan.ts","quota.ts"])
+    copyFileSync(join(import.meta.dirname,name),join(cwd,name));
+  // In this isolated checkout the native boundary records calls. No iCloud access.
+  writeFileSync(join(cwd,"native.ts"),`export const swiftSource="unused",nativePath=()=>import.meta.dirname+"/fixture";`);
+  writeFileSync(join(cwd,"fixture"),`#!/usr/bin/env node
+    const fs=require("node:fs");
+    const [action,folder]=process.argv.slice(2);
+    const request=JSON.parse(fs.readFileSync(0,"utf8"));
+    fs.appendFileSync("requests",action+":"+folder+"\\n");
+    if(action==="inventory") console.log(JSON.stringify(["first.mov","next.mov","keep.mov","skip.mp4"].map((name,i)=>({
+      name,lastUsed:10+i,identity:name,bytes:1100000,allocated:1100000,conflict:false
+    }))));
+    if(action==="move") {
+      fs.appendFileSync(process.env.HOME+"/Library/Application Support/Room/events.jsonl",JSON.stringify({
+        id:request.id,event:"released",folder,name:request.item.name,bytes:request.item.bytes
+      })+"\\n");
+      fs.truncateSync(process.env.HOME+"/"+folder+"/filler",0);
+    }
+  `,{mode:0o700});
+  const quota=join(cwd,"quota.ts");
+  writeFileSync(quota,readFileSync(quota,"utf8").replace("export function quota() {","export function quota() { return 50e9;"));
+  for (const folder of ["Desktop","Movies"]) {
+    mkdirSync(join(home,folder));
+    writeFileSync(join(home,folder,"filler"),Buffer.alloc(4e6,1));
+  }
+  writeFileSync(join(cwd,"room.local.ts"),`
+    import {Local,Room} from "./policy.ts";
+    export default Room.run("Mac",function*(){
+      const mac=yield* Local.Disk("Home",{keepFree:"100 GB"});
+      for(const folder of ["Movies","Desktop"]) yield* mac.budget(folder,{path:"~/"+folder,limit:"1 MB",
+        onOver:{kind:"archive",mode:folder==="Desktop" ? "automatic" : "review",after:"30d",
+        minimum:"1 MB",files:["*.mov"],skip:f=>f.name==="keep.mov"}});
+    });
+  `);
+  execFileSync(process.execPath,["--input-type=module","-e",`
+    import assert from "node:assert/strict";
+    import {readFileSync,existsSync} from "node:fs";
+    import {run,preview,restore} from "./engine.ts";
+    import {free,file,hash} from "./storage.ts";
+    const target=free()+1e9;
+    assert.equal(preview().count,0);
+    assert.equal(run("monitor",target,{automatic:true}).completed,0);
+    assert.equal(run("daily",target,{automatic:true}).completed,0);
+    assert.equal(run("target",1,{automatic:true}).completed,0);
+    assert.equal(existsSync("requests"),false);
+    const result=run("target",target,{automatic:true});
+    assert.equal(result.count,2);
+    assert.equal(result.completed,1);
+    assert.match(restore("last"),/Desktop/);
+    assert(existsSync(file("pins/"+hash("Desktop/first.mov"))));
+    assert(!existsSync(file("pins/"+hash("first.mov"))));
+    assert.equal(readFileSync("requests","utf8"),"inventory:Desktop\\nmove:Desktop\\nrestore:Desktop\\n");
+  `],{cwd,env:{...process.env,HOME:home}});
 });
 
 test("free-space math includes leases, reports the residual gap and distinguishes unknown from zero", () => {
@@ -283,6 +367,8 @@ test("the transfer dock stays separate from long budgets and shows the real rout
     assert.match(plain(rows),/Folder 10/);
     assert.doesNotMatch(plain(rows),/Recording.mov/);
     assert.match(plain(dock),/● Active[\s\S]*Downloads .*→ +iCloud Drive\/Room\/Downloads/);
+    const other=overviewPanels({...current,transfer:{...current.transfer,folder:"Desktop"}},width,opts);
+    assert.match(plain(other.dock),/Desktop .*→ +iCloud Drive\/Room\/Desktop/);
     assert.match(plain(dock),/Uploading +Recording.mov +82 MB/);
     assert.match(plain(dock),/10 of 30 videos moved/);
     assert.doesNotMatch(plain(dock),/Previous/);

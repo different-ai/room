@@ -1,6 +1,7 @@
 import { bytes, duration, Local, Room as Graph, type ArchiveFile } from "./room.ts";
 export { Apple, Local } from "./room.ts";
 import { reserve } from "./storage.ts";
+import { budgetRoutes } from "./actions.ts";
 
 type Size = Parameters<typeof bytes>[0];
 type Video = ArchiveFile;
@@ -36,7 +37,7 @@ export const Room = {
     const rules = graph.resources.filter(r => r.kind === "archive");
     if (disks.length !== 1 || disks[0].path !== "~")
       throw new Error("Room.run requires one home disk.");
-    if (rules.length > 1) throw new Error("Room.run supports one live archive rule.");
+    if (rules.length > 1) throw new Error("Use one Downloads rule and onOver for budget archives.");
     const rule = rules[0];
     if (rule) {
       if (rule.to.provider !== "iCloud" || rule.from.roots.length !== 1)
@@ -45,8 +46,9 @@ export const Room = {
     }
     // The native inventory, rather than the generic folder scanner, checks pins and iCloud state.
     const resources = graph.resources.filter(r => r.kind === "disk" || r.kind === "budget");
+    const routes = budgetRoutes(resources.filter(r=>r.kind==="budget"));
     return {
-      graph, stack: { name, resources }, reserve, keepFree: bytes(disks[0].keepFree),
+      graph, stack: { name, resources }, routes, reserve, keepFree: bytes(disks[0].keepFree),
       downloads: rule ? {
         from: rule.from.roots[0], files: rule.from.patterns, olderThan: rule.after,
         skip: rule.skip, to: `iCloud Drive/${rule.to.path}`,
@@ -85,6 +87,7 @@ export function room(config: Original | Config) {
   });
   return {
     stack,
+    routes:[],
     reserve,
     keepFree: bytes(keepFree),
     downloads,

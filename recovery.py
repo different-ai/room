@@ -76,6 +76,8 @@ def pinned(path, info, finder_metadata=False):
         return True
     if hashlib.sha256(os.fsencode(path.name)).hexdigest() in pins:
         return True
+    if path.is_relative_to(HOME) and hashlib.sha256(os.fsencode(path.relative_to(HOME))).hexdigest() in pins:
+        return True
     encoded = os.fsencode(path)
     n = LIB.listxattr(encoded, BUFFER, len(BUFFER), 1)
     if n < 0: return True

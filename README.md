@@ -93,7 +93,50 @@ or [automatic mode](#background-checks-on-macos).
 `keepFree` is a continuing free-space target. Other apps can consume space at
 any time. Room rechecks after each file, stops at the target, and reports any
 remaining shortfall if eligible files run out. `mac.budget` measures named folder
-budgets independently. A budget never authorizes a move or deletion.
+budgets independently. A limit alone never authorizes a move or deletion.
+
+### Folder actions
+
+Give a budget an `onOver` response to tell Room what to do when usage
+exceeds the limit. Without one, the folder just shows an alert. Tab **2**
+explains each response. `room actions` previews them without moving files.
+
+```ts
+yield* mac.budget("Desktop", {
+  path: "~/Desktop", limit: "15 GB",
+  onOver: {
+    kind: "archive", mode: "review",
+    files: ["*.mov"], after: "30d", minimum: "50 MB",
+  },
+});
+
+yield* mac.budget("Media cache", {
+  path: "~/Library/Caches/Media", limit: "10 GB",
+  onOver: {
+    kind: "review", label: "App settings",
+    detail: "Check offline downloads before changing retention in the app.",
+  },
+});
+```
+
+The first example measures the current overage and selects oldest eligible
+videos until the estimated private bytes cover it. `room actions --list Desktop`
+shows the candidate names before quota checks. `room actions --json` reports
+each preview independently; don't sum overlapping review and archive forecasts.
+The second is guidance only. An optional `batch` can point to a private
+`room recovery --list` selection. Review actions never run shell commands.
+
+Only change `mode` to `"automatic"` after reviewing and approving the rule.
+In `--until-target` mode Room checks Downloads first, then each enabled budget
+in declaration order. It remeasures the folder and free space between files,
+stopping that route when the folder is within budget or the disk target is met.
+Budget transfers keep 10 GB of iCloud quota in reserve. Each source can have
+one archive budget. Supported sources are direct MOV and MP4 files in
+`~/Desktop` or `~/Movies`, older than 30 days or a stricter age you set.
+The corresponding destination is `iCloud Drive/Room/Desktop` or
+`iCloud Drive/Room/Movies`. Room skips iCloud-managed sources, checks pins
+and conflicts, verifies uploads and records the source folder for restore.
+Daily and manual Downloads batches do not include budget routes.
 
 ## Live terminal dashboard
 
@@ -188,8 +231,8 @@ change. No command in this review uploads or removes anything.
 The review counts only private APFS storage. It checks complete packages,
 reserves iCloud space across all proposed uploads, and excludes cloud batches
 when quota is unknown. The forecast assumes every selected item can be
-released after review. The live service still reads only the active archive
-rule. Check free space after each approved batch and stop at the target.
+released after review. The service reads live rules separately.
+Check free space after each approved batch and stop at the target.
 
 When the current rules fall short, press `c` on Overview, Rules or Review.
 Paste the prompt into a local AI chat to find more space and draft a separate
@@ -279,7 +322,7 @@ Monitoring never moves files. Stop the previous service before changing modes:
 | Command | Permission |
 | --- | --- |
 | `node cli.ts start` | Observe only. |
-| `node cli.ts start --until-target` | Archive one eligible Downloads video at a time until `keepFree` is met or candidates run out. This may move every matching file. |
+| `node cli.ts start --until-target` | Archive one eligible video at a time using Downloads and explicitly enabled folder actions until `keepFree` is met or candidates run out. |
 | `node cli.ts start --auto` | Legacy limited mode: one batch, up to three files and 1 GB, every 24 hours. |
 
 Room checks quota before starting and at least once per minute between uploads
@@ -289,9 +332,8 @@ Limited mode reserves the batch before upload, even if interrupted.
 Budget overruns are reported, not permission to delete caches or worktrees.
 
 In your active config, use `mac.archive` to narrow the file types, raise the minimum age
-or add `skip` exceptions. Only Downloads MOV/MP4 → iCloud Drive/Room/Downloads
-is supported for live transfers. Finder tags and Room pins are always protected.
-Omit `mac.archive` to disable future archiving. The next check reads the config;
+or add `skip` exceptions for Downloads. Finder tags and Room pins are always protected.
+Omit `mac.archive` and set budget archives to review to disable future archiving. The next check reads the config;
 the active batch continues under the rule it started with.
 
 ## Make space, pause and restore

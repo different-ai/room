@@ -46,7 +46,7 @@ or install a cloud account.
 
 ## Find more space
 
-1. Read `node cli.ts audit --json`. Report the measured gap including reservations,
+1. Read `node cli.ts audit --json` and `node cli.ts actions --json`. Report the measured gap including reservations,
    live mode, eligible count, quota, conflicts and next age threshold. A forecast
    is not a transfer. When the queue is empty, look beyond Downloads.
 2. Use `node cli.ts discover --json` for a foreground metadata scan. If a
@@ -60,7 +60,8 @@ or install a cloud account.
    the six discovery folders. Use only local metadata. A single measurement
    cannot establish a trend. Never count a budget, guest VM space, previous
    transfers, unknown or shared APFS bytes as recoverable.
-4. Separate recurring rules from one-time opportunities. For each, give the
+4. Separate recurring rules from one-time opportunities. For each growing
+   or over-budget folder propose a specific `onOver` response. Give the
    selector, age, trigger, exclusions, destination or owning app, verification,
    restore procedure and conditional private bytes. Protect pinned, open,
    recent, linked, conflicting and cloud-only items, whole projects and
@@ -83,10 +84,12 @@ or install a cloud account.
   pins, upload, move, restore or delete files as part of setup. Don't commit
   personal rules, scan output, history or paths.
 - Show the estimate and ask before activation.
-- Only direct `.mov` / `.mp4` files older than 30 days in `~/Downloads` →
-  `iCloud Drive/Room/Downloads` are supported for live archiving. See
-  [the archive example](README.md#how-the-rules-work) and confirm the exact
-  rule and mode with the person first. A running service reloads its config.
+- Only direct `.mov` / `.mp4` videos older than 30 days qualify. Downloads
+  uses `mac.archive`. Desktop and Movies use a budget with `onOver` and a
+  matching iCloud Drive/Room subfolder. Draft new budget archives with
+  `mode:"review"`. Use `kind:"review"` for app-managed resources. See
+  [folder actions](README.md#folder-actions) and confirm the exact rule
+  and mode before enabling it. A running service reloads its config.
 
 For development, run `pnpm check` on macOS. Use a temporary checkout and
 isolated home for setup tests, never a personal Downloads folder.

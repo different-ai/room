@@ -3,11 +3,11 @@ import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { audit, printAudit, scanArchive } from "./audit.ts";
+import { audit, budgetActions, printAudit, scanArchive } from "./audit.ts";
 import { printOverview } from "./overview.ts";
 import { copyPrompt, spacePrompt } from "./prompt.ts";
 import { mode, status, render as describeRun, start, stop } from "./service.ts";
-import { history, pause, pin, preview, restore, run } from "./engine.ts";
+import { budgetQueue, history, pause, pin, preview, restore, run } from "./engine.ts";
 import { bytes, duration } from "./room.ts";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 import policy, { configPath } from "./config.ts";
@@ -23,19 +23,21 @@ const usage = `Room  /  Storage as code
   room tui                    Interactive dashboard in Terminal; snapshot in captured output
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
   room audit                  Check cloud capacity, transfer evidence and rule coverage
+  room actions [--json]       Preview folder responses and over-budget video queues
+  room actions --list <name>  List potential video transfers for one folder budget
   room discover [--with-review]  Find older file groups outside the current rule (read-only)
   room config                 Show the active TypeScript config
   room recovery               Review private recovery batches and forecast free space
   room recovery --list <batch>        List eligible paths, largest first
   room recovery --reveal <batch> [rank]   Select candidates in Finder
   room start                  Monitor at login and every five minutes
-  room start --until-target   Archive eligible Downloads videos to iCloud until target
+  room start --until-target   Run enabled archive routes to iCloud until target
   room start --auto           Limited mode: one batch up to 1 GB per 24 hours
   room make 20GB              Reach 20 GB total free under the active rule
   room make 20GB --dry-run    Preview without moving files (also supports --json)
   room status                 Progress and storage budgets
   room pause 2h / room resume Pause between files or resume on the next check
-  room pin <path>             Exclude a Downloads video; undo with room unpin <path>
+  room pin <path>             Exclude a source video; undo with room unpin <path>
   room history                Show transfer IDs and outcomes
   room restore last           Restore the latest move or specify its ID; pins the copy
   room stop                   Disable background checks and login startup
@@ -104,10 +106,32 @@ try {
       throw new Error("Unexpected arguments. See room --help.");
   }
   if (values.help) console.log(usage);
+  else if (cmd==="actions" && values.list!==undefined) {
+    expect(1,"list");
+    const route=policy.routes.find(r=>r.budget.name===values.list);
+    if (!route) throw new Error("Use the exact name of a video archive budget from room actions.");
+    const queue=budgetQueue(route);
+    console.log(`Preview only · ${queue.items.length} candidates before quota · ${route.from} → ${route.to}`);
+    for (const item of queue.items) console.log(`${gb(item.allocated)}  ${clean(item.name)}`);
+  }
+  else if (cmd==="actions") {
+    expect(1,"json");
+    const report=budgetActions();
+    if (machine) console.log(JSON.stringify(report,null,2));
+    else {
+      console.log("Room · read-only preview · folder actions when over budget");
+      for (const r of report.rows) {
+        const state=r.over==null ? "usage unknown" : r.over ? `${gb(r.over)} over` : "within budget";
+        console.log(`\n${clean(r.name)} · ${state} · ${clean(r.label)}\n  ${clean(r.detail)}`);
+        if ("count" in r) console.log(`  ${r.count} candidates · ${r.potential==null ? "quota unknown" : gb(r.potential)+" potential"} · ${r.conflicts} conflicts · ${r.quotaSkips ?? "?"} quota skips`);
+        if (r.batch) console.log(`  room recovery --list ${r.batch}`);
+      }
+    }
+  }
   else if (cmd === "discover") {
     expect(1,"json","with-review");
     const {discover}=await import("./recovery.ts");
-    await discover(policy.keepFree,policy.patterns,!!values["with-review"],machine);
+    await discover(policy.keepFree,policy.patterns,!!values["with-review"],machine,policy.routes.filter(r=>r.mode==="automatic"));
   }
   else if (cmd === "recovery") {
     const { reviewLocal } = await import("./recovery.ts");

@@ -79,7 +79,7 @@ static int snapshot(int tui) {
     const char *sql = "SELECT json_extract(?1,'$.target'), json_extract(?1,'$.outcome'),"
         "json_extract(?1,'$.count'), json_extract(?1,'$.completed'), json_extract(?1,'$.pid'),"
         "json_extract(?1,'$.transfer.bytes'), json_extract(?1,'$.conflicts'), json_extract(?1,'$.reserved'),"
-        "json_extract(?1,'$.note') WHERE json_valid(?1)";
+        "json_extract(?1,'$.note') WHERE json_valid(?1) AND json_extract(?1,'$.multiple') IS NOT 1";
     int shown = 0;
     if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
         sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK ||

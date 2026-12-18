@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { history, inspectQueue } from "./engine.ts";
+import { history, inspectQueue, destination, automaticRoutes, targetQueue, select, budgetQueue } from "./engine.ts";
+import { responseText } from "./actions.ts";
 import { plan } from "./plan.ts";
 import { capacity, fitQuota, quota } from "./quota.ts";
 import policy, { configPath } from "./config.ts";
@@ -33,12 +33,11 @@ export function recent(events = history()) {
   return events.slice(0,60).map(({at,event,bytes,id}) => ({at,event,bytes,id}));
 }
 function evidence(conflicts: ReadonlySet<string>) {
-  const base = join(homedir(), "Library/Mobile Documents/com~apple~CloudDocs/Room/Downloads");
   const events = history();
   const reviewItems: {id:string;bytes:number;conflict:boolean}[]=[];
   const flag = (e:typeof events[number]) => {
     review++;
-    reviewItems.push({id:e.id,bytes:e.bytes,conflict:conflicts.has(e.name)});
+    reviewItems.push({id:e.id,bytes:e.bytes,conflict:(!e.folder || e.folder==="Downloads") && conflicts.has(e.name)});
   };
   let archived = 0, offDisk = 0, bytes = 0, local = 0, review = 0;
   for (const event of events) {
@@ -49,7 +48,7 @@ function evidence(conflicts: ReadonlySet<string>) {
     }
     archived++;
     try {
-      const meta = lstatSync(join(base,event.name));
+      const meta = lstatSync(join(destination(event.folder),event.name));
       if (!meta.isFile() || meta.size !== event.bytes) { flag(event); continue; }
       if (meta.blocks === 0) { offDisk++; bytes += event.bytes; }
       else local++;
@@ -88,7 +87,7 @@ export function scanBudgets(reuse = false) {
     const selector = JSON.stringify(r.from);
     const cached = state.budgets.find(row => row.name === r.name && (!row.source || row.source === selector));
     const background = !state.active ? "stopped" : !cached ? "pending" : cached.error ?? "measured";
-    const base = { name:r.name, source, background, growth:null };
+    const base = { name:r.name, source, background, growth:null, response:responseText(r.onOver,r.from.pattern,state.mode==="target") };
     const result = (used:number,matched:number,measuredAt=Date.now(),stale=false) => {
       const limit = bytes(r.limit);
       return { ...base, used, limit, matched, measuredAt,
@@ -111,29 +110,53 @@ export function scanBudgets(reuse = false) {
 }
 
 export function scanArchive() {
-  const rule = policy.downloads;
+  const state = inspect(true);
+  const extras=state.mode==="target" ? automaticRoutes() : [];
+  const rule = policy.downloads ?? extras[0];
   const cloud = rule ? quota() : null;
   let eligible: number | null = null, count: number | null = null, conflicts: number | null = null;
   let fit: ReturnType<typeof fitQuota> | null = null;
   let queue:ReturnType<typeof inspectQueue>|undefined;
   if (rule) {
     try {
-      queue = inspectQueue();
-      const p = queue.plan;
+      if (policy.downloads) queue = inspectQueue();
+      const primary=queue?.plan ?? select([],false);
+      const p = extras.length ? targetQueue(primary) : {...primary,unavailable:[]};
+      if (p.unavailable.length && !p.count) throw new Error("Budget inventory unavailable");
       eligible = p.potential; count = p.count; conflicts = p.conflicts;
       if (cloud !== null) fit = fitQuota(p.items,cloud);
     } catch { /* Leave the inventory unknown, rather than claiming there are no candidates. */ }
   }
   const transfers = evidence(queue?.conflicts ?? new Set());
-  const state = inspect(true);
   const { active, mode, free, target, gap, reserved, pausedUntil, nextBatch } = state;
-  const route = rule ? { from: rule.from, to: rule.to, age: rule.olderThan, files: rule.files } : null;
+  const next=extras.find(r=>r.folder===state.latest?.transfer?.folder);
+  const display=next ?? rule;
+  const route = display ? { from: display.from, to: display.to, age: display.olderThan, files: display.files } : null;
   const estimate = rule ? capacity(gap,eligible,cloud,fit?.recoverable)
     : { maximum: 0, residual: gap, bound: "No archive rule" };
   const progress = runProgress(state);
   return { at: Date.now(), active, mode, free, target, gap, reserved, pausedUntil, nextBatch,
-    cloud, route, eligible, count, conflicts, fit, transfers, progress, breakdown:queue?.breakdown,
+    cloud, route, eligible, count, conflicts, fit, transfers, progress, breakdown:extras.length ? undefined : queue?.breakdown,
     activity: activity(state,eligible), ...estimate };
+}
+export function budgetActions() {
+  const state=inspect(true);
+  const cloud=policy.routes.length ? quota() : null;
+  const rows=policy.stack.resources.filter(r=>r.kind==="budget").map(b=>{
+    const response=responseText(b.onOver,b.from.pattern,state.mode==="target");
+    const latest=state.budgets.find(row=>row.name===b.name && row.source===JSON.stringify(b.from));
+    const over=latest && !latest.error && latest.used!=null ? Math.max(0,latest.used-bytes(b.limit)) : null;
+    const base={name:b.name,limit:bytes(b.limit),over,measuredAt:latest?.measuredAt,...response};
+    const route=policy.routes.find(r=>r.budget===b);
+    if (!route) return base;
+    try {
+      const queue=budgetQueue(route);
+      const fit=cloud===null ? null : fitQuota(queue.items,cloud);
+      return {...base,over:queue.over,measuredAt:Date.now(),count:queue.items.length,conflicts:queue.conflicts,
+        potential:fit?.recoverable ?? null,quotaSkips:fit?.skipped ?? null};
+    } catch { return {...base,over:null,error:"Scan unavailable"}; }
+  });
+  return {mode:"preview",service:state.mode,gap:state.gap,cloud,rows};
 }
 export function audit(reuse = false) {
   const budgets = scanBudgets(reuse);
@@ -167,7 +190,7 @@ export function printAudit(a: Audit) {
     ...(a.fit?.skipped ? [`${a.fit.skipped} files too large for remaining quota`] : []),
     `${a.transfers.offDisk}/${a.transfers.archived} archived files off disk · ${a.transfers.local} downloaded · ${a.transfers.review} to review`,
     "",
-    ...a.budgets.map(b => `${b.name}: ${fmt(b.used)} / ${fmt(b.limit)} · ${b.status} · monitor only` +
+    ...a.budgets.map(b => `${b.name}: ${fmt(b.used)} / ${fmt(b.limit)} · ${b.status} · ${b.response.label}` +
       (b.background === "measured" ? "" : ` · background: ${b.background}`)),
   ].join("\n");
 }

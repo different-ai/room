@@ -5,8 +5,9 @@ import Darwin
 let fm = FileManager.default
 let home = fm.homeDirectoryForCurrentUser
 let cloud = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
-let downloads = home.appendingPathComponent("Downloads")
-let archive = cloud.appendingPathComponent("Room/Downloads")
+let folder = CommandLine.arguments.dropFirst(2).first ?? "Downloads"
+let source = home.appendingPathComponent(folder)
+let archive = cloud.appendingPathComponent("Room").appendingPathComponent(folder)
 let state = home.appendingPathComponent("Library/Application Support/Room")
 let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemIsUploadedKey,
     .ubiquitousItemIsUploadingKey, .ubiquitousItemUploadingErrorKey,
@@ -72,7 +73,8 @@ struct Request: Decodable {
     var hash: String?
 }
 func pin(_ name: String) -> URL {
-    state.appendingPathComponent("pins").appendingPathComponent(hex(SHA256.hash(data: Data(name.utf8))))
+    let key = folder == "Downloads" ? name : "\(folder)/\(name)"
+    return state.appendingPathComponent("pins").appendingPathComponent(hex(SHA256.hash(data: Data(key.utf8))))
 }
 // st_blocks includes extents held by clones or snapshots. Only credit storage
 // APFS confirms is private, using the same attribute as the recovery scanner.
@@ -105,7 +107,7 @@ func entry(_ u: URL) throws -> Item? {
 func record(_ event: String, _ id: String, _ src: URL, _ bytes: Int64, _ hash: String) throws {
     if id.isEmpty { return }
     let row: [String: Any] = ["at": ISO8601DateFormatter().string(from: Date()), "id": id,
-        "event": event, "name": src.lastPathComponent, "bytes": bytes, "hash": hash]
+        "event": event, "name": src.lastPathComponent, "folder": folder, "bytes": bytes, "hash": hash]
     let fd = open(state.appendingPathComponent("events.jsonl").path,
                   O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
     try check(fd >= 0, "Cannot open journal")
@@ -188,13 +190,15 @@ func restore(_ src: URL, _ dst: URL, _ size: Int64, _ hash: String?) throws {
 }
 
 func run() throws {
-    let args = Array(CommandLine.arguments.dropFirst())
+    try check(CommandLine.arguments.count <= 3 && ["Downloads","Desktop","Movies"].contains(folder),
+              "Invalid archive folder")
+    let args = Array(CommandLine.arguments.dropFirst().prefix(1))
     try directory(cloud)
     try check(fm.ubiquityIdentityToken != nil && fm.isUbiquitousItem(at: cloud), "iCloud Drive unavailable")
-    if args == ["test"] {
+    if args == ["test"] && CommandLine.arguments.count == 2 {
         let name = "room-test-\(UUID().uuidString).mov"
-        let src = downloads.appendingPathComponent(name), dst = cloud.appendingPathComponent(name)
-        try directory(downloads)
+        let src = source.appendingPathComponent(name), dst = cloud.appendingPathComponent(name)
+        try directory(source)
         let data = Data(repeating: 42, count: 1048576)
         try data.write(to: src, options: .withoutOverwriting)
         try move(src, dst, fingerprint(info(src)), "")
@@ -205,12 +209,16 @@ func run() throws {
         print("Disposable file restored byte-for-byte and cleaned up")
         return
     }
-    try directory(downloads)
+    try directory(source)
+    try check(!fm.isUbiquitousItem(at: source), "Source folder is already managed by iCloud")
     let room = archive.deletingLastPathComponent()
     for u in [room, archive] where fm.fileExists(atPath: u.path) { try directory(u) }
     if args == ["inventory"] {
-        let urls = try fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-        try output(try urls.filter { ["mov","mp4"].contains($0.pathExtension.lowercased()) }.compactMap(entry))
+        let urls = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+        try output(try urls.filter { ["mov","mp4"].contains($0.pathExtension.lowercased()) }.compactMap { url -> Item? in
+            guard let item = try entry(url), item.conflict || !busy(url) else { return nil }
+            return item
+        })
         return
     }
     let request = try JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
@@ -219,7 +227,7 @@ func run() throws {
           ["mov","mp4"].contains((item.name as NSString).pathExtension.lowercased())
           else { throw Failure(description: "Invalid file") }
     try directory(state)
-    let src = downloads.appendingPathComponent(item.name), dst = archive.appendingPathComponent(item.name)
+    let src = source.appendingPathComponent(item.name), dst = archive.appendingPathComponent(item.name)
     if args == ["restore"] {
         try restore(dst, src, item.bytes, request.hash)
         try record("restored", id, src, item.bytes, request.hash ?? "")
