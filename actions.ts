@@ -1,10 +1,12 @@
 import { bytes, duration, type BudgetRule, type Response } from "./room.ts";
 
-export const folders = ["Downloads","Desktop","Movies"] as const;
+export const folders = ["Downloads","Desktop","Movies","ZIPs","Cap","Ableton"] as const;
 export type Folder = typeof folders[number];
 export function location(folder:Folder="Downloads") {
   if (!folders.includes(folder)) throw new Error("Unsupported archive folder");
-  return {from:`~/${folder}`,to:`iCloud Drive/Room/${folder}`};
+  const from=folder==="ZIPs" ? "~/Downloads" : folder==="Cap" ? "~/Library/Application Support/so.cap.desktop/recordings" :
+    folder==="Ableton" ? "~/Music/Ableton/Live Recordings" : `~/${folder}`;
+  return {from,to:`iCloud Drive/Room/${folder}`};
 }
 export function budgetRoutes(budgets:BudgetRule[]) {
   const seen=new Set<string>();
@@ -18,7 +20,7 @@ export function budgetRoutes(budgets:BudgetRule[]) {
     }
     const folder=folders.find(f=>f===b.from.pattern);
     if (action.kind!=="archive" || !["review","automatic"].includes(action.mode) ||
-        b.from.kind!=="folders" || b.from.root!=="~" || !folder || folder==="Downloads" ||
+        b.from.kind!=="folders" || b.from.root!=="~" || !(folder==="Desktop" || folder==="Movies") ||
         !action.files?.length || action.files.some(p=>p!=="*.mov" && p!=="*.mp4") ||
         duration(action.after)<duration("30d"))
       throw new Error("Budget archives require ~/Desktop or ~/Movies, MOV/MP4, at least 30 days and explicit review or automatic mode.");

@@ -1,6 +1,8 @@
 import { activity, runProgress, type Audit, type State } from "./audit.ts";
 import { capacity } from "./quota.ts";
 import { location } from "./actions.ts";
+import type { Job, Settings } from "./jobs.ts";
+import type { RecoverySummary } from "./recovery.ts";
 
 export const ink = "#f0f2ed", muted = "#a1abb5", quiet = "#8090a0", line = "#303b45";
 export const paper = "#0d1218", amber = "#ffc166", mint = "#65e1b7", blue = "#91c4ff", red = "#ff9783";
@@ -31,19 +33,24 @@ type Overview = Pick<Audit,"free"|"target"|"reserved"|"gap"|"maximum"|"residual"
   lastMove?: { at:string; bytes:number };
   offDisk?: { count:number; bytes:number };
   netChange?:number;
+  multiple?:boolean;
+  queues?:Audit["queues"];
+  unavailable?:string[];
+  reason?:string;
 };
 
-type Scan = Pick<Audit,"at"|"eligible"|"cloud"|"fit"|"route"> & Partial<Pick<Audit,"budgets"|"conflicts"|"transfers"|"count"|"breakdown">>;
+type Scan = Pick<Audit,"at"|"eligible"|"cloud"|"fit"|"route"> & Partial<Pick<Audit,"budgets"|"conflicts"|"transfers"|"count"|"breakdown"|"queues"|"multiple"|"unavailable">>;
 export function liveOverview(s: State, audit?: Scan, folders = audit?.budgets): Overview {
   // A newer run supersedes an older inventory, even before the next full scan.
   const run = s.latest;
   const newer = run && run.target===s.target && audit && Date.parse(run.at)>audit.at && s.mode==="target";
-  const pending = run?.outcome === "working" || (newer && run.potential!=null)
+  const pending = (run?.outcome === "working" && !audit) || (newer && run.potential!=null)
     ? run.potential ?? null : audit ? audit.eligible : s.recoverable;
   const estimate = audit?.route === null ? {maximum:0,residual:s.gap,bound:"No archive rule"} :
     capacity(s.gap,pending,audit?.cloud ?? null,audit?.fit?.skipped ? audit.fit.recoverable : undefined);
   return { ...s, ...estimate, activity:activity(s,pending), progress:runProgress(s), route:audit?.route,
     current:run?.current, transfer:run?.transfer,
+    multiple:run?.multiple || audit?.multiple,queues:audit?.queues,unavailable:audit?.unavailable,reason:run?.note,
     count:newer && run.count!=null ? Math.max(0,run.count-run.completed) : audit?.count,
     breakdown:audit?.breakdown,
     reviewConflicts:audit?.transfers?.reviewItems.filter(e=>e.conflict).length,
@@ -86,6 +93,7 @@ export function transferStage(id:string | undefined, events:Audit["transfers"]["
     case "started": return "Uploading";
     case "verified": return "Verified";
     case "moved": return "Freeing space";
+    case "stored": return "Checking original";
     case "released": return "Released";
     default: return "Preparing";
   }
@@ -96,8 +104,8 @@ function archiveStatus(a: Overview) {
   if (a.activity === "Archiving") return "Rechecking space";
   if (["Stopped","Paused","Monitor","Daily limit","Target met"].includes(a.activity)) return a.activity;
   if (a.scanFailed) return "Scan failed · r to retry";
-  if (a.checking) return "Checking Downloads…";
-  if (a.bound === "Inventory unknown") return "Downloads unavailable";
+  if (a.checking) return a.multiple ? "Checking routes…" : "Checking Downloads…";
+  if (a.bound === "Inventory unknown") return a.multiple?"Inventory unavailable":"Downloads unavailable";
   if (a.bound === "Quota unknown") return "iCloud quota unknown";
   if (!a.maximum && a.bound === "iCloud capacity") return "Not enough iCloud space";
   if (a.activity === "Blocked") return "Needs attention · room status";
@@ -158,7 +166,7 @@ function goalRows(a: Overview, width:number, frame?:number): Row[] {
       [p(a.residual ? `   ${fmt(a.residual)} ${room>=26 ? "still needed" : "left"}` : "   Goal within reach",muted)]);
   } else if (a.offDisk?.count) {
     legend.push([p(`${fmt(a.offDisk.bytes)} archived`,blue,true)],
-      [p(`${a.offDisk.count} ${a.offDisk.count===1 ? "video" : "videos"} off disk`,muted)]);
+      [p(`${a.offDisk.count} ${a.multiple?"files":a.offDisk.count===1 ? "video" : "videos"} off disk`,muted)]);
   }
   const size = wide ? 43 : 24;
   const grid:Row[] = [[p("╭─ ",border),p(heading,quiet),p(" "+"─".repeat(size-heading.length-5)+"╮",border)]];
@@ -181,6 +189,7 @@ function goalRows(a: Overview, width:number, frame?:number): Row[] {
 type ViewOptions = {
   stage?:string; frame?:number; height?:number; interactive?:boolean; notice?:string; recovery?:boolean;
   last?:{name:string; bytes:number; at:string};
+  manager?:{summary?:RecoverySummary;rules:Partial<Record<Job,Settings>>;results:Record<string,{error?:string;items?:number;at:number}|null>};
 };
 
 export function transferRows(a:Overview,width:number,options:ViewOptions):Row[] {
@@ -193,10 +202,12 @@ export function transferRows(a:Overview,width:number,options:ViewOptions):Row[] 
   const state=active ? "● Active" : empty ? "○ Idle" : `○ ${status}`;
   const color=active ? mint : warning ? amber : muted;
   const current=active ? location(a.transfer?.folder) : a.route;
-  const from=clean(current?.from ?? "~/Downloads").replace(/^~\//,"");
-  const to=clean(current?.to ?? "iCloud Drive/Room/Downloads");
+  const from=!active && a.multiple ? "Enabled folders" : active && (a.transfer?.folder==="Cap" || a.transfer?.folder==="Ableton") ? a.transfer.folder :
+    clean(current?.from ?? "~/Downloads").replace(/^~\//,"");
+  const to=!active && a.multiple ? "iCloud Drive/Room" : clean(current?.to ?? "iCloud Drive/Room/Downloads");
   const age=a.route?.age.replace(/^(\d+)d$/,"$1 days").replace(/^(\d+)h$/,"$1 hours");
-  const right=empty ? "No eligible videos" : age && !active ? `Videos older than ${age}` : "";
+  const nothing=a.multiple?"No eligible files":"No eligible videos";
+  const right=empty ? nothing : age && !active && !a.multiple ? `Videos older than ${age}` : "";
   const statusRow=[p(state,color,true),p("   ")];
   const split=cells(statusRow)+from.length+to.length+8>width;
   const left=split ? [] : statusRow;
@@ -204,10 +215,10 @@ export function transferRows(a:Overview,width:number,options:ViewOptions):Row[] 
   const showRight=!split && !!right && space>=right.length+(empty ? 4 : 8);
   const length=Math.min(20,space-(showRight ? right.length+3 : 0));
   const route=[...left,p(from),...track(active ? options.frame : undefined,length),p(to)];
-  if (split) rows.push([p(state,color,true),...(empty ? [p(" · No eligible videos",muted)] : [])]);
+  if (split) rows.push([p(state,color,true),...(empty ? [p(` · ${nothing}`,muted)] : [])]);
   if (showRight) route.push(p(spaces(width-cells(route)-right.length)),p(right,empty ? muted : quiet));
   rows.push(route);
-  if (empty && !split && !showRight) rows.push([p("No eligible videos",muted)]);
+  if (empty && !split && !showRight) rows.push([p(nothing,muted)]);
 
   const fileRow=(label:string,name:string,detail:string,highlight:boolean)=>{
     const room=width-label.length-detail.length-4;
@@ -227,7 +238,7 @@ export function transferRows(a:Overview,width:number,options:ViewOptions):Row[] 
   }
   if (a.progress) {
     const {completed,total,transferred}=a.progress;
-    const count=`${completed} of ${total} videos moved`;
+    const count=`${completed} of ${total} ${a.multiple?"files":"videos"} moved`;
     const amount=`${fmt(transferred)} verified`;
     const row=[p(count),p(`  ·  ${amount}`,muted)];
     if (cells(row)>width) rows.push([p(count)],[p(amount,muted)]);
@@ -257,6 +268,85 @@ export function overviewPanels(a: Overview, width: number, options: ViewOptions 
   // Reserve the route and the full grid before giving space to folder bars.
   const bodyHeight=height-dock.length-4-Number(height>=22)-Number(height>=32);
   const idle=options.interactive && !a.checking && !a.scanFailed && a.activity==="Idle" && a.count===0;
+  if(options.manager && options.interactive) {
+    const {summary,rules,results}=options.manager;
+    const lineItem=(name:string,value:string,color=muted)=>{
+      const right=clip(clean(value),Math.max(12,width-19));
+      pair([p(clip(clean(name),width-right.length-2))],[p(right,color)]);
+    };
+    const heading=(text:string,right="")=>pair([title(text)],[p(right,quiet)]);
+    const over=(b:Overview["budgets"][number])=>Math.max(0,(b.used??0)-(b.limit??Infinity));
+    const sorted=[...a.budgets].sort((a,b)=>over(b)-over(a));
+    const stale=(b:Overview["budgets"][number])=>!!b.error || b.background==="scan timed out" && !("measuredAt" in b &&
+      typeof b.measuredAt==="number" && Date.now()-b.measuredAt<300000);
+    const active=moving(a);
+    rows.push(...goalRows(a,width,active ? options.frame : undefined));
+    if(bodyHeight>=21) add();
+    const status=active?"● Archiving":idle?"Nothing moving":archiveStatus(a);
+    const hint=active?`${a.progress!.total-a.progress!.completed} left in this batch`:
+      idle?"No eligible files":a.activity==="Waiting"?"Next check within 5 min":"";
+    pair([p(status,active?mint:ink,true)],[p(hint,muted)]);
+    if (a.activity==="Blocked" && a.reason) add(p(clip(clean(a.reason.split("UserInfo=")[0]),width),amber));
+    if (active && a.residual && a.multiple) add(p("Grid estimate covers this batch only",quiet));
+    if (idle) add(p("Automatic checks every 5 min",muted));
+    rows.push(...queueRows(a,width));
+    if (Object.keys(rules).length) add(p("[a] Manage automatic rules",blue,true));
+    if (options.notice) add(p(clip(options.notice,width),blue));
+    divider();
+    const grouped=Object.entries(a.queues??{}).filter(([,q])=>q.count);
+    if(grouped.length) {
+      heading("Archive queue","Last scan · potential");
+      for(const [folder,q] of grouped) lineItem(folder==="ZIPs"?"Downloads ZIPs":folder,
+        `${q.count} files   ${fmt(q.potential)}   → iCloud`,blue);
+    } else if(active) lineItem("In progress",`${a.transfer?.folder??"Downloads"} → iCloud`,mint);
+    const review=summary?.batches.filter(b=>{
+      const mode=b.id==="models" ? rules.whisper?.mode==="automatic" && rules.diffusion?.mode==="automatic" :
+        rules[b.id as Job]?.mode==="automatic";
+      return b.count && !mode && !a.queues?.[b.id==="desktop"?"Desktop":b.id] &&
+        !a.budgets.some(x=>x.response?.batch===b.id && x.response.label==="Emulator uses it") &&
+        !(b.id==="desktop" && a.budgets.some(x=>x.response?.label==="Auto archive"));
+    })??[];
+    if(review.length) {
+      heading("Ready for review","5 Review");
+      for(const b of review) lineItem(b.name,`${b.count} items   ${fmt(b.potential)} potential`,amber);
+    }
+    const blocked=(a.unavailable??[]).filter(name=>!active || name!==a.transfer?.folder)
+      .map(name=>[name,results[name.toLowerCase()]?.error??"Check access"]);
+    for (const id of ["browser","temp","whisper","diffusion"] as const)
+      if(rules[id]?.mode==="automatic" && results[id]?.error) blocked.push([id,results[id]!.error!]);
+    if(blocked.length){
+      heading("Blocked rules","2 Rules");
+      for (const [name,why] of blocked) lineItem(name,why,amber);
+    }
+    const automatic=(b:Overview["budgets"][number])=>b.response?.label==="Auto archive" ||
+      (b.response?.batch==="models" && rules.whisper?.mode==="automatic" && rules.diffusion?.mode==="automatic") ||
+      (b.response?.batch && rules[b.response.batch as Job]?.mode==="automatic");
+    for(const managed of [true,false]){
+      const group=sorted.filter(b=>over(b)>0 && !!automatic(b)===managed);
+      if(!group.length) continue;
+      heading(managed?"Automatic · over budget":"App or manual review","2 Rules");
+      for(const b of group){
+        const detail=stale(b)?"Last reading":b.response?.label??"Review";
+        const n=over(b);
+        lineItem(b.name,`${detail} · ${fmt(n)} over`,stale(b)?quiet:n>=10e9 || n>=b.limit! ? red : amber);
+      }
+    }
+    if (a.offDisk?.count && a.maximum) lineItem("Verified off disk",`${a.offDisk.count} files · ${fmt(a.offDisk.bytes)}`,mint);
+    if (a.gap && !active && proposalNeeded(a)) add(...promptAction(width));
+    if(bodyHeight>=20) add();
+    divider();
+    heading("Folder budgets","Usage / limit");
+    for (const b of sorted) {
+      const ratio=b.used==null || !b.limit?0:b.used/b.limit;
+      const color=stale(b)?quiet:ratio>=1.5?red:ratio>1?amber:mint;
+      const text=b.used==null ? "Unavailable" : `${stale(b)?"Last: ":""}${fmt(b.used)} / ${fmt(b.limit)}  ${Math.round(100*ratio)}%`;
+      const n=Math.max(0,width-28-text.length);
+      const filled=Math.min(n,Math.round(n*ratio));
+      pair([p(clip(clean(b.name),Math.min(24,width-text.length-2)).padEnd(n?26:0)),
+        p("━".repeat(filled),color),p("─".repeat(n-filled),line)],[p(text,color)]);
+    }
+    return {rows,dock};
+  }
   if (idle) {
     pair([p("0 files moving",ink,true),p(" · Queue empty",muted)],
       [p(options.recovery ? "[5] Recovery plan · not queued" : "No eligible videos",blue)]);
@@ -348,7 +438,7 @@ export function ruleRows(a: Overview, audit: Audit | undefined, width:number, no
   if (!audit) { note("Checking rules…"); return rows; }
   const {route,transfers} = audit;
   if (route) {
-    pair("Archive old videos",archiveStatus(a),a.activity==="Archiving" ? mint : amber);
+    pair(a.multiple?"Archive routes":"Archive old videos",archiveStatus(a),a.activity==="Archiving" ? mint : amber);
     note(`${route.from} → ${route.to}`);
     note(`${route.files.join("  ")}  ·  older than ${route.age}  ·  skip pinned`,blue);
     note(`${audit.count ?? "?"} eligible · ${fmt(audit.eligible)} · ${fmt(audit.cloud)} left in iCloud`);
@@ -367,7 +457,7 @@ export function ruleRows(a: Overview, audit: Audit | undefined, width:number, no
         note(text.slice(0,end),blue);
         text=text.slice(end).trimStart();
       }
-      if (b.response.batch) note(`room recovery --list ${b.response.batch}`,quiet);
+      if (b.response.batch) note(b.response.batch==="temp"?"room maintenance":`room recovery --list ${b.response.batch}`,quiet);
       if (b.response.label==="Review archive") note(`Preview files: room actions --list ${JSON.stringify(b.name)}`,quiet);
     }
     if (b.growth) {

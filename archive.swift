@@ -6,9 +6,13 @@ let fm = FileManager.default
 let home = fm.homeDirectoryForCurrentUser
 let cloud = home.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
 let folder = CommandLine.arguments.dropFirst(2).first ?? "Downloads"
-let source = home.appendingPathComponent(folder)
-let archive = cloud.appendingPathComponent("Room").appendingPathComponent(folder)
 let state = home.appendingPathComponent("Library/Application Support/Room")
+let package = ["Cap","Ableton"].contains(folder)
+let zip = folder == "ZIPs" || package
+let source = package ? state.appendingPathComponent("staging/\(folder)") :
+    home.appendingPathComponent(folder == "ZIPs" ? "Downloads" : folder)
+let archive = cloud.appendingPathComponent("Room").appendingPathComponent(folder)
+let extensions = zip ? ["zip"] : ["mov","mp4"]
 let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemIsUploadedKey,
     .ubiquitousItemIsUploadingKey, .ubiquitousItemUploadingErrorKey,
     .ubiquitousItemHasUnresolvedConflictsKey, .ubiquitousItemDownloadingStatusKey]
@@ -73,7 +77,7 @@ struct Request: Decodable {
     var hash: String?
 }
 func pin(_ name: String) -> URL {
-    let key = folder == "Downloads" ? name : "\(folder)/\(name)"
+    let key = folder == "Downloads" || folder == "ZIPs" ? name : "\(folder)/\(name)"
     return state.appendingPathComponent("pins").appendingPathComponent(hex(SHA256.hash(data: Data(key.utf8))))
 }
 // st_blocks includes extents held by clones or snapshots. Only credit storage
@@ -95,12 +99,14 @@ func privateBytes(_ u: URL, _ s: stat) -> Int64 {
 func entry(_ u: URL) throws -> Item? {
     let s = try info(u)
     let used = max(s.st_birthtimespec.tv_sec, s.st_mtimespec.tv_sec, s.st_atimespec.tv_sec)
-    guard !u.lastPathComponent.hasPrefix("."), ["mov","mp4"].contains(u.pathExtension.lowercased()),
+    guard !u.lastPathComponent.hasPrefix("."), extensions.contains(u.pathExtension.lowercased()),
           s.st_mode & S_IFMT == S_IFREG, s.st_nlink == 1, s.st_flags == 0, s.st_uid == getuid(),
-          s.st_size > 0, s.st_blocks > 0, used < time(nil) - 30 * 86400,
+          s.st_size > 0, s.st_blocks > 0, package || used < time(nil) - 30 * 86400,
           !fm.isUbiquitousItem(at: u), !fm.fileExists(atPath: pin(u.lastPathComponent).path),
           (try u.resourceValues(forKeys: [.tagNamesKey])).tagNames?.isEmpty != false else { return nil }
-    return Item(name: u.lastPathComponent, bytes: s.st_size, allocated: privateBytes(u, s),
+    let allocated = privateBytes(u,s)
+    if folder == "ZIPs" && allocated < 50_000_000 { return nil }
+    return Item(name: u.lastPathComponent, bytes: s.st_size, allocated: allocated,
                 lastUsed: used, identity: fingerprint(s),
                 conflict: fm.fileExists(atPath: archive.appendingPathComponent(u.lastPathComponent).path))
 }
@@ -135,7 +141,8 @@ func move(_ src: URL, _ dst: URL, _ expected: String, _ id: String) throws {
         cloned.st_mtimespec.tv_sec == s.st_mtimespec.tv_sec && cloned.st_mtimespec.tv_nsec == s.st_mtimespec.tv_nsec &&
         cloned.st_nlink == 1 && cloned.st_flags == s.st_flags, "Source changed during clone")
     let copy = try info(dst)
-    let deadline = Date().addingTimeInterval(900)
+    // Large packages can take longer than a small video on a slow uplink.
+    let deadline = Date().addingTimeInterval(min(21600,900+Double(s.st_size)/250000))
     var delay = 0.15
     while try !uploaded(dst) {
         try check(Date() < deadline, "Upload timed out; original retained")
@@ -153,9 +160,20 @@ func move(_ src: URL, _ dst: URL, _ expected: String, _ id: String) throws {
         uploaded(dst) && fingerprint(info(src)) == fingerprint(cloned), "File changed during upload")
     try check(unlink(src.path) == 0, "Could not remove verified original")
     try record("moved", id, src, s.st_size, hash)
-    try fm.evictUbiquitousItem(at: dst)
+    try release(src,dst,id,s.st_size,hash)
+}
+func release(_ src: URL, _ dst: URL, _ id: String, _ size: Int64, _ hash: String) throws {
     let until = Date().addingTimeInterval(60)
-    delay = 0.05
+    var delay = 0.05
+    while true {
+        do { try fm.evictUbiquitousItem(at: dst); break }
+        catch {
+            let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
+            guard underlying?.domain == NSPOSIXErrorDomain, underlying?.code == Int(EBUSY),
+                  Date() < until, try uploaded(dst) else { throw error }
+            Thread.sleep(forTimeInterval: 1)
+        }
+    }
     while true {
         let v = try URL(fileURLWithPath: dst.path).resourceValues(forKeys: keys)
         let blocks = try info(dst).st_blocks
@@ -165,7 +183,7 @@ func move(_ src: URL, _ dst: URL, _ expected: String, _ id: String) throws {
         Thread.sleep(forTimeInterval: delay)
         delay = min(0.5, delay * 2)
     }
-    try record("released", id, src, s.st_size, hash)
+    try record(package ? "stored" : "released", id, src, size, hash)
 }
 
 func restore(_ src: URL, _ dst: URL, _ size: Int64, _ hash: String?) throws {
@@ -178,7 +196,7 @@ func restore(_ src: URL, _ dst: URL, _ size: Int64, _ hash: String?) throws {
     try check(v.ubiquitousItemIsUploaded == true && v.ubiquitousItemHasUnresolvedConflicts == false,
               "Cannot confirm cloud copy")
     try fm.startDownloadingUbiquitousItem(at: src)
-    let deadline = Date().addingTimeInterval(900)
+    let deadline = Date().addingTimeInterval(min(21600,900+Double(size)/250000))
     while try !uploaded(src) {
         try check(Date() < deadline, "Download timed out")
         Thread.sleep(forTimeInterval: 1)
@@ -190,7 +208,7 @@ func restore(_ src: URL, _ dst: URL, _ size: Int64, _ hash: String?) throws {
 }
 
 func run() throws {
-    try check(CommandLine.arguments.count <= 3 && ["Downloads","Desktop","Movies"].contains(folder),
+    try check(CommandLine.arguments.count <= 3 && (["Downloads","Desktop","Movies"].contains(folder) || zip),
               "Invalid archive folder")
     let args = Array(CommandLine.arguments.dropFirst().prefix(1))
     try directory(cloud)
@@ -215,26 +233,42 @@ func run() throws {
     for u in [room, archive] where fm.fileExists(atPath: u.path) { try directory(u) }
     if args == ["inventory"] {
         let urls = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-        try output(try urls.filter { ["mov","mp4"].contains($0.pathExtension.lowercased()) }.compactMap { url -> Item? in
-            guard let item = try entry(url), item.conflict || !busy(url) else { return nil }
-            return item
+        try output(try urls.filter { extensions.contains($0.pathExtension.lowercased()) }.compactMap { url -> Item? in
+            do {
+                guard let item = try entry(url), item.conflict || !busy(url) else { return nil }
+                return item
+            } catch {
+                var s = stat()
+                if lstat(url.path,&s) != 0 && errno == ENOENT { return nil }
+                throw error
+            }
         })
         return
     }
     let request = try JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
     guard let item = request.item, let id = request.id, !id.isEmpty,
           !item.name.contains("/"), !item.name.contains("\0"), !item.name.hasPrefix("."),
-          ["mov","mp4"].contains((item.name as NSString).pathExtension.lowercased())
+          extensions.contains((item.name as NSString).pathExtension.lowercased())
           else { throw Failure(description: "Invalid file") }
     try directory(state)
     let src = source.appendingPathComponent(item.name), dst = archive.appendingPathComponent(item.name)
+    if args == ["release"] {
+        let s = try info(dst)
+        try check(s.st_mode & S_IFMT == S_IFREG && s.st_nlink == 1 && s.st_size == item.bytes &&
+                  !fm.fileExists(atPath: src.path) && !busy(dst) && !fm.fileExists(atPath: pin(item.name).path),
+                  "Archive changed, busy or pinned")
+        try check(try uploaded(dst) && hex(digest(dst)) == request.hash && uploaded(dst), "Cannot confirm uploaded copy")
+        try release(src,dst,id,item.bytes,request.hash!)
+        return
+    }
     if args == ["restore"] {
         try restore(dst, src, item.bytes, request.hash)
-        try record("restored", id, src, item.bytes, request.hash ?? "")
+        if !package { try record("restored", id, src, item.bytes, request.hash ?? "") }
         return
     }
     guard args == ["move"], let current = try entry(src), current.identity == item.identity,
-          current.allocated > 0, current.allocated == item.allocated, !current.conflict else {
+          current.allocated > 0, current.allocated == item.allocated, !current.conflict,
+          folder != "ZIPs" || current.allocated >= 50_000_000 else {
         throw Failure(description: "Source changed, protected or no longer private")
     }
     try directory(room, create: true)

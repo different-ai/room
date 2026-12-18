@@ -72,14 +72,21 @@ static int snapshot(int tui) {
         !stat(ROOM_HOME "/Library/LaunchAgents/local.room.monitor.plist", &config) &&
         config.st_mtime <= st.st_mtime && time(NULL) - st.st_mtime < 900 &&
         faccessat(dir, "paused-until", F_OK, 0) && faccessat(dir, "leases", F_OK, 0);
-    if (!ok) { close(dir); return 0; }
+    if (!ok) {
+        close(dir);
+        if (!tui) return 0;
+        printf("\033[?1049h\033[H\033[2J\033[1;38;2;255;193;102m  ROOM   1 Overview\033[0m\r\n\r\n"
+               "  %.2f GB free now · Checking rules…\r\n",(double)disk.f_bavail*disk.f_bsize/1e9);
+        fflush(stdout);
+        return 1;
+    }
     // Use the system JSON parser via SQLite, with no database on disk.
     sqlite3 *db = NULL;
     sqlite3_stmt *q = NULL;
     const char *sql = "SELECT json_extract(?1,'$.target'), json_extract(?1,'$.outcome'),"
         "json_extract(?1,'$.count'), json_extract(?1,'$.completed'), json_extract(?1,'$.pid'),"
         "json_extract(?1,'$.transfer.bytes'), json_extract(?1,'$.conflicts'), json_extract(?1,'$.reserved'),"
-        "json_extract(?1,'$.note') WHERE json_valid(?1) AND json_extract(?1,'$.multiple') IS NOT 1";
+        "json_extract(?1,'$.note'),json_extract(?1,'$.transfer.folder'),json_extract(?1,'$.multiple') WHERE json_valid(?1)";
     int shown = 0;
     if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
         sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK ||
@@ -93,16 +100,21 @@ static int snapshot(int tui) {
     int pid = sqlite3_column_int(q, 4), conflicts = sqlite3_column_int(q, 6);
     double bytes = sqlite3_column_double(q, 5);
     if (!outcome || !note || target <= 0 || sqlite3_column_int64(q, 7)) goto end;
-    int idle = !strcmp(outcome, "idle") && !strcmp(note, "No eligible Downloads videos.") && !count;
+    int multi=sqlite3_column_int(q,10);
+    const char *folder=(const char *)sqlite3_column_text(q,9);
+    if (!folder) folder="Downloads";
+    if (strcmp(folder,"Downloads") && strcmp(folder,"Desktop") && strcmp(folder,"Movies") &&
+        strcmp(folder,"ZIPs") && strcmp(folder,"Cap") && strcmp(folder,"Ableton")) goto end;
+    int idle = !strcmp(outcome, "idle") && (!strcmp(note, "No eligible Downloads videos.") ||
+        !strcmp(note,"No eligible files in active routes.")) && !count;
     int active = !strcmp(outcome, "working") && bytes > 0 && pid > 0 && !kill(pid, 0);
-    if (!idle && !(active && tui)) goto end;
+    if ((!idle || multi) && !tui) goto end;
     char when[16];
     time_t at = st.st_mtime;
     strftime(when, sizeof when, "%H:%M:%S", localtime(&at));
     if (tui) {
         printf("\033[?1049h\033[H\033[2J\033[1;38;2;255;193;102m  ROOM   1 Overview\033[0m\r\n");
         if (idle) printf("  0 files moving · Queue empty\r\n");
-        if (tui>=24) previous(db,dir,config.st_mtime,1);
         printf("\r\n  ");
     }
     printf("%.2f GB free now · keep %.6g GB free\n", freeGB, target);
@@ -116,10 +128,12 @@ static int snapshot(int tui) {
     }
     if (freeGB < target) printf("%.2f GB short of target\n", target-freeGB);
     else printf("Target met\n");
-    printf("%s%s   Downloads → iCloud Drive/Room/Downloads\n",tui ? "\r  " : "",active ? "● Active" : "○ Idle");
-    if (active) printf("\r  %d of %d videos moved · %.1f MB in progress\n",done,count,bytes/1e6);
-    else printf("%sNo eligible videos · %d conflict%s · checked %s\n",tui ? "\r  " : "",conflicts,conflicts==1 ? "" : "s",when);
-    if (tui>=24 && idle) previous(db,dir,config.st_mtime,0);
+    if (idle && multi) printf("\r  ○ Idle   Enabled folders → iCloud Drive/Room\n");
+    else if (active || idle) printf("%s%s   %s → iCloud Drive/Room/%s\n",tui ? "\r  " : "",active ? "● Active" : "○ Idle",
+        !strcmp(folder,"ZIPs")?"Downloads":folder,folder);
+    if (active) printf("\r  %d of %d files moved · %.1f MB in progress\n",done,count,bytes/1e6);
+    else if (idle) printf("%sNo eligible %s · %d conflict%s · checked %s\n",tui ? "\r  " : "",multi?"files":"videos",conflicts,conflicts==1 ? "" : "s",when);
+    if (tui>=24 && idle && !multi) previous(db,dir,config.st_mtime,0);
     fflush(stdout);
     shown = 1;
 end:

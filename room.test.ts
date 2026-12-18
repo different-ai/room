@@ -17,6 +17,21 @@ import { activity, type State } from "./audit.ts";
 import { cells, liveOverview, overview, overviewPanels, proposalNeeded, transferStage, type Row } from "./overview.ts";
 import { spacePrompt } from "./prompt.ts";
 import { execFileSync, spawnSync } from "node:child_process";
+import {validateRules} from "./jobs.ts";
+
+test("management rules have fixed scopes, age floors and a whole-queue cloud reserve",()=>{
+  assert.throws(()=>validateRules({temp:{mode:"automatic",hours:71}}));
+  assert.throws(()=>validateRules({browser:{mode:"automatic",hours:48,repo:"~/../other"}}));
+  assert.throws(()=>validateRules({zips:{mode:"automatic",hours:720,batch:0}}));
+  assert.throws(()=>validateRules(JSON.parse('{"temp":{"mode":"automatic","hours":72,"root":"~"}}')));
+  assert.equal(validateRules({temp:{mode:"review",hours:72}}).temp?.mode,"review");
+  assert.deepEqual(fitQuota([{bytes:3e9,allocated:3e9},{bytes:1e9,allocated:1e9,folder:"ZIPs"}],12e9,true),
+    {recoverable:1e9,skipped:1});
+});
+
+test("cleanup guards, package verification and restore are enforced on disposable fixtures",()=>{
+  execFileSync("/usr/bin/python3",["-B",join(import.meta.dirname,"maintenance_test.py")],{stdio:"pipe"});
+});
 
 test("first setup plans against existing folders without enabling transfers or replacing a personal policy", t => {
   const home = mkdtempSync(join(tmpdir(), "room-setup-"));
@@ -196,7 +211,7 @@ test("a target check uses only opted-in over-budget folders and restores to the 
   t.after(()=>rmSync(home,{recursive:true,force:true}));
   const cwd=join(home,"checkout");
   mkdirSync(cwd);
-  for (const name of ["room.ts","policy.ts","actions.ts","config.ts","engine.ts","storage.ts","plan.ts","quota.ts"])
+  for (const name of ["room.ts","policy.ts","actions.ts","config.ts","engine.ts","storage.ts","plan.ts","quota.ts","jobs.ts","projects.ts"])
     copyFileSync(join(import.meta.dirname,name),join(cwd,name));
   // In this isolated checkout the native boundary records calls. No iCloud access.
   writeFileSync(join(cwd,"native.ts"),`export const swiftSource="unused",nativePath=()=>import.meta.dirname+"/fixture";`);
@@ -248,6 +263,17 @@ test("a target check uses only opted-in over-budget folders and restores to the 
     assert(existsSync(file("pins/"+hash("Desktop/first.mov"))));
     assert(!existsSync(file("pins/"+hash("first.mov"))));
     assert.equal(readFileSync("requests","utf8"),"inventory:Desktop\\nmove:Desktop\\nrestore:Desktop\\n");
+    const {appendFileSync,writeFileSync}=await import("node:fs");
+    appendFileSync(file("events.jsonl"),JSON.stringify({id:"12345678-abcd",event:"released",folder:"ZIPs",name:"test.zip",bytes:123})+"\\n");
+    assert.match(restore("12345678-abcd"),/Downloads/);
+    assert(existsSync(file("pins/"+hash("test.zip"))));
+    assert(readFileSync("requests","utf8").endsWith("restore:ZIPs\\n"));
+    const {toggle,rules}=await import("./jobs.ts");
+    writeFileSync("management.local.json",JSON.stringify({temp:{mode:"review",hours:72}}));
+    const old=hash(JSON.stringify(rules().temp));
+    toggle("temp",old);
+    assert.equal(rules().temp.mode,"automatic");
+    assert.throws(()=>toggle("temp",old),/Rule changed/);
   `],{cwd,env:{...process.env,HOME:home}});
 });
 
@@ -336,6 +362,21 @@ function goalView(free:number, possible:number|null, reserved=0, target=100e9) {
 }
 
 const plain = (rows:Row[]) => rows.map(r=>r.map(([s])=>s).join("")).join("\n");
+
+test("the manager separates queue estimates, app blockers and automatic overages on one screen",()=>{
+  const view={...goalView(80e9,12e9),multiple:true,queues:{ZIPs:{count:4,potential:12e9}},
+    unavailable:["Cap"],current:"bundle.zip",transfer:{folder:"ZIPs" as const,id:"move",bytes:1e9},
+    budgets:[{name:"VM",used:13e9,limit:10e9,response:{label:"Inspect",detail:"Use the app"}},
+      {name:"Scratch",used:10e9,limit:5e9,response:{label:"72h cleanup",detail:"Disposable only",batch:"temp"}}]};
+  const manager={rules:{temp:{mode:"automatic" as const,hours:72}},results:{cap:{at:1,error:"Close Cap first"}}};
+  for(const width of [48,72,104]){
+    const {rows,dock}=overviewPanels(view,width,{height:32,interactive:true,manager,frame:5});
+    assert.ok([...rows,...dock].every(row=>cells(row)<=width));
+    assert.match(plain(rows),/80 GB free[\s\S]*Manage automatic rules[\s\S]*Downloads ZIPs[\s\S]*Close Cap first/);
+    assert.match(plain(rows),/Automatic · over budget[\s\S]*Scratch[\s\S]*App or manual review[\s\S]*VM/);
+    assert.match(plain(dock),/Downloads.*→.*Room\/ZIPs[\s\S]*bundle.zip/);
+  }
+});
 
 function gridCounts(rows: Row[]) {
   const grid = rows.filter(row=>row[0]?.[0]==="│ ").map(row=>plain([row]).split("│")[1]).join("");

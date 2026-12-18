@@ -12,10 +12,10 @@ export function quota() {
 
 // Walk the same oldest-first queue as the uploader. A small file can still
 // fit after a larger one was skipped. Quota is charged in logical bytes.
-export function fitQuota(items: readonly { bytes: number; allocated: number; folder?:string }[], cloud: number) {
+export function fitQuota(items: readonly { bytes: number; allocated: number; folder?:string }[], cloud: number, reserve=false) {
   let available = cloud, recoverable = 0, skipped = 0;
   for (const item of items) {
-    if (item.bytes + (item.folder && item.folder!=="Downloads" ? 10e9 : 0) > available) { skipped++; continue; }
+    if (item.bytes + (reserve || item.folder && item.folder!=="Downloads" ? 10e9 : 0) > available) { skipped++; continue; }
     available -= item.bytes;
     recoverable += Math.min(item.bytes, item.allocated);
   }

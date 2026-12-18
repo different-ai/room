@@ -8,7 +8,8 @@ import { recent, savedScreen, type Audit, type State } from "./audit.ts";
 import { history, type Event } from "./engine.ts";
 import { copyPrompt } from "./prompt.ts";
 import { inspect } from "./service.ts";
-import { state } from "./storage.ts";
+import { hash, state } from "./storage.ts";
+import { jobs, results, rules, toggle, type Job } from "./jobs.ts";
 import policy, { configName, configPath } from "./config.ts";
 import type { Review } from "./examples/next.run.ts";
 import { hasRecovery, type RecoverySummary } from "./recovery.ts";
@@ -43,6 +44,9 @@ function refreshJournal() {
   last=events.find(e=>e.event==="released");
 }
 let reviewing = false, reviewError = "";
+let policies=rules(), outcomes=results(), receipts=results("cleanup");
+let editing=false, selected=0, confirm=false;
+const ids=()=>Object.keys(policies) as Job[];
 let tab = 0, scroll = 0, limit = 0, done = false;
 const loading = new Set<string>();
 const errors = { status:"", archive:"", folders:"" };
@@ -82,14 +86,47 @@ function draw() {
   const logs = audit?.transfers;
   const stage=home?.transfer ? transferStage(home.transfer.id,journal ?? []) : undefined;
   const options={interactive:true,height,stage,frame:animate ? frame : undefined,notice,recovery:hasRecovery,last};
-  if (tab!==0 && home) dock=[rule,...transferRows(home,w,options)];
-  if (tab===0 && home) {
-    const panels=overviewPanels(home,w,options);
+  if ((tab!==0 || editing) && home) dock=[rule,...transferRows(home,w,options)];
+  if(editing) {
+    title("Automatic rules","Esc · Back");
+    row(p("Runs below the free-space goal in target mode.",muted));
+    const key=ids()[selected], setting=policies[key]!;
+    const meaning=jobs[key][2]+` · older than ${setting.hours}h`+(setting.batch?` · up to ${setting.batch} per check`:"");
+    for(let i=0;i<meaning.length;i+=w) row(p(meaning.slice(i,i+w),blue));
+    if(setting.repo) row(p(clip(clean(setting.repo),w),quiet));
+    if(jobs[key][2].startsWith("Archive")) row(p("Verify upload first · restore by move ID",muted));
+    else row(p("Deletion is permanent. No restore in Room.",amber,true));
+    row(p("↑↓ Choose   Enter Change",blue,true));
+    rows.push([p("─".repeat(w),line)]);
+    for(const [index,id] of ids().entries()) {
+      const on=policies[id]!.mode==="automatic", focus=index===selected;
+      split([p((focus?"› ":"  ")+jobs[id][0],focus?amber:ink,focus)],[p(on?"Automatic":"Review",on?mint:quiet)]);
+    }
+    if (confirm) {
+      rows.length=0;
+      title(jobs[key][0],"Esc · Cancel");
+      row(p(`Press y to ${setting.mode==="automatic"?"disable":"enable"} this rule`,amber,true));
+      if (!jobs[key][2].startsWith("Archive")) row(p("Deletion is permanent.",amber));
+      for(let i=0;i<meaning.length;i+=w) row(p(meaning.slice(i,i+w),blue));
+      if(setting.repo) row(p(clip(clean(setting.repo),w),quiet));
+      scroll=0;
+    } else scroll=Math.max(0,rows.length-ids().length+selected-(height-dock.length-7));
+  } else if (tab===0 && home) {
+    const panels=overviewPanels(home,w,{...options,manager:{summary:recovery,rules:policies,results:outcomes}});
     rows.push(...panels.rows);
     dock=panels.dock;
   } else if (tab === 1 && home) {
     rows.push(...ruleRows(home,audit,w,notice));
   } else if (tab === 2) {
+    const cleanups=ids().filter(id=>receipts[id]?.items);
+    if(cleanups.length) {
+      title("Last cleanup by rule","Items · private bytes");
+      for(const id of cleanups) {
+        const r=receipts[id];
+        split([p(jobs[id][0]),p(small?"":`   ${stamp(r.at)}`,quiet)],[p(`${r.items} · ${fmt(r.private)}`,mint)]);
+      }
+      blank();
+    }
     title("Archive history",logs ? `${logs.offDisk} off disk at audit` : "Loading…");
     const entries = journal ?? logs?.recent;
     if (entries) {
@@ -134,7 +171,7 @@ function draw() {
       rows.push(current);
     }
   } else if (tab === 4 && hasRecovery) {
-    title("Recovery plan","Review only");
+    title("Recovery estimates",ids().length?"[a] Manage rules":"Review only");
     if (home) split([p(`${fmt(home.free)} free now`,mint,true)],[p(`${fmt(home.target+home.reserved)} goal`,quiet)]);
     if (reviewError) row(p(reviewError,red));
     if (recovery) {
@@ -157,7 +194,10 @@ function draw() {
       if (a.cloud===null) row(p("iCloud quota unknown · uploads excluded",amber));
       for (const b of a.batches) {
         blank();
-        title(clean(b.id), clean(b.action));
+        const enabled=b.id==="models" ? policies.whisper?.mode==="automatic" && policies.diffusion?.mode==="automatic" :
+          b.id==="desktop" ? policy.routes.some(r=>r.folder==="Desktop" && r.mode==="automatic") :
+          policies[b.id as Job]?.mode==="automatic";
+        title(clean(b.id),enabled?"Automatic · safety checks apply":clean(b.action));
         if (b.destination) row(p(clip(clean(b.destination),w),blue));
         if (b.noQuota) row(p(`${b.noQuota} excluded by iCloud quota`,amber));
         if (b.uncredited) row(p(clip(`${fmt(b.uncredited)} excluded · no confirmed private bytes`,w),amber));
@@ -264,9 +304,11 @@ function refresh() {
   try {
     const previous = live?.latest;
     live = inspect(true);
+    outcomes=results();receipts=results("cleanup");
+    if(!editing) policies=rules();
     if (previous && previous.at !== live.latest?.at && live.latest?.outcome !== "working") refreshScan("archive");
     if (previous?.transfer?.id !== live.latest?.transfer?.id) frame=0;
-    if (!journal || live.latest?.transfer || previous?.transfer || previous?.at!==live.latest?.at) refreshJournal();
+    if (!journal || previous?.at!==live.latest?.at) refreshJournal();
     errors.status="";
   } catch { errors.status="Status unavailable · r retry"; }
   draw();
@@ -275,7 +317,7 @@ function refresh() {
 function refreshScan(part: "archive" | "folders", force = false) {
   if (done || loading.has(part)) return;
   loading.add(part);
-  const timeout = part === "folders" ? 240_000 : 90_000;
+  const timeout = part === "folders" ? 240_000 : 180_000;
   const child=execFile(node,[scanner,part,force ? "fresh" : "cached","display"],{timeout},(err,out)=>{
     children.delete(child);
     if (done) return;
@@ -296,7 +338,7 @@ function refreshScan(part: "archive" | "folders", force = false) {
 function scan(force = false) {
   try { config=readFileSync(configPath,"utf8"); }
   catch { config="Config unavailable"; }
-  refreshScan("archive");
+  if (force || !archive || Date.now()-archive.at>=300_000) refreshScan("archive");
   if (tab===4) loadReview(force);
   if (force || !priorFolders || Date.now()-priorFolders.at>=300_000) refreshScan("folders",force);
   draw();
@@ -315,7 +357,7 @@ function queueInventory() {
 for (const folder of [...(policy.downloads ? ["Downloads"] : []), ...policy.routes.filter(r=>r.mode==="automatic").map(r=>r.folder)]) {
   try {
     const watcher=watch(join(homedir(),folder),(_,name)=>{
-      if (!name || /\.(mov|mp4)$/i.test(name)) queueInventory();
+      if (!name || /\.(mov|mp4|zip)$/i.test(name)) queueInventory();
     });
     watcher.on("error",()=>watcher.close());
     watchers.push(watcher);
@@ -327,11 +369,16 @@ try {
       const updated=savedReview(hasRecovery);
       if (updated?.kind==="recovery") recovery=updated.data;
       if (updated?.kind==="sample") proposal=updated.data;
-      if (updated) { reviewError=""; if (tab===4) draw(); }
+      if (updated) { reviewError=""; if (tab===4 || tab===0) draw(); }
       return;
     }
     if (name==="display-archive.json") {
       archive=savedScreen("archive")?.data ?? archive;
+      draw();
+      return;
+    }
+    if(name==="display-folders.json") {
+      folders=savedScreen("folders")?.data??folders;
       draw();
       return;
     }
@@ -352,6 +399,28 @@ ui.on("destroy",()=>{
 });
 ui.on("resize",draw);
 ui.keyInput.on("keypress",key=>{
+  if(editing) {
+    if(key.name==="escape" && confirm) confirm=false;
+    else if(key.name==="escape" || key.name==="q"){editing=false;confirm=false;scroll=0;}
+    else if(confirm && key.name==="y" && !key.ctrl && !key.meta) {
+      const id=ids()[selected];
+      try {
+        toggle(id,hash(JSON.stringify(policies[id])));
+        policies=rules();
+        notice=`${jobs[id][0]} · ${policies[id]!.mode} next check`;
+        refreshScan("archive");
+      } catch {notice="Rule changed or unavailable · reopen Room";}
+      confirm=false;editing=false;scroll=0;
+    } else if(!confirm) {
+      if(key.name==="up" || key.name==="k") selected=Math.max(0,selected-1);
+      if(key.name==="down" || key.name==="j") selected=Math.min(ids().length-1,selected+1);
+      if(key.name==="return" || key.name==="enter") confirm=true;
+    }
+    draw();return;
+  }
+  if(key.name==="a" && !key.ctrl && !key.meta && ids().length && [0,4].includes(tab)) {
+    selected=0;editing=true;confirm=false;scroll=0;draw();return;
+  }
   if (key.name==="q" || key.name==="escape") { ui.destroy();return; }
   if (key.name==="c" && !key.ctrl && !key.meta && live && [0,1,4].includes(tab)) {
     const view=currentView(live);
@@ -372,7 +441,6 @@ ui.keyInput.on("keypress",key=>{
   if (key.name==="tab" || key.name==="left" || key.name==="right" || /^[1-5]$/.test(key.name)) {
     tab=/^[1-5]$/.test(key.name) ? Number(key.name)-1 : (tab+(key.name==="left" || key.shift ? tabs.length-1 : 1))%tabs.length;
     if (tab===4) loadReview();
-    if (tab===2) refresh();
     scroll=0;
   }
   draw();

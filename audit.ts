@@ -1,13 +1,14 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { history, inspectQueue, destination, automaticRoutes, targetQueue, select, budgetQueue } from "./engine.ts";
-import { responseText } from "./actions.ts";
+import { history, inspectQueue, destination, automaticRoutes, targetQueue, select, budgetQueue, extraJobs } from "./engine.ts";
+import { location, responseText } from "./actions.ts";
 import { plan } from "./plan.ts";
 import { capacity, fitQuota, quota } from "./quota.ts";
 import policy, { configPath } from "./config.ts";
 import { inspect } from "./service.ts";
 import { growth, readGrowth } from "./growth.ts";
 import { bytes } from "./room.ts";
+import { rules } from "./jobs.ts";
 import { file, gb, hash, init, read, save } from "./storage.ts";
 
 export type State = ReturnType<typeof inspect>;
@@ -20,7 +21,7 @@ export function activity(s: State, eligible?: number | null) {
   if (!s.gap) return "Target met";
   if (s.latest?.outcome === "working") return "Archiving";
   if (s.nextBatch && s.nextBatch > Date.now()) return "Daily limit";
-  if (s.latest?.outcome === "idle" && s.latest.note === "Remaining videos are busy or pinned." && eligible) return "Busy or pinned";
+  if (s.latest?.outcome === "idle" && /^Remaining (files|videos) are busy or pinned/.test(s.latest.note) && eligible) return "Busy or pinned";
   if (s.latest?.outcome === "blocked") {
     const empty = /^(No eligible Downloads videos|No more eligible videos)/.test(s.latest.note);
     if (empty) return eligible === 0 ? "Idle" : "Waiting";
@@ -64,7 +65,7 @@ export function runProgress(state: State) {
 }
 // Screen data only. Never use a saved scan to choose files for a transfer.
 type Screens = { archive: ReturnType<typeof scanArchive>; folders: ReturnType<typeof scanBudgets> };
-const displayKey = () => hash(configPath+read(configPath)+JSON.stringify(policy.stack));
+const displayKey = () => hash(configPath+read(configPath)+JSON.stringify([policy.stack,rules()]));
 export function savedScreen<K extends keyof Screens>(part:K, maxAge=86400_000): {at:number; data:Screens[K]} | undefined {
   try {
     const record=JSON.parse(read(file(`display-${part}.json`)));
@@ -82,6 +83,8 @@ export function saveScreen<K extends keyof Screens>(part:K,data:Screens[K]) {
 export function scanBudgets(reuse = false) {
   const state = inspect(true);
   const history = readGrowth();
+  const recentFolders: {name:string;source:string;measuredAt?:number;used?:number;matched?:number}[]|undefined=
+    reuse ? savedScreen("folders",300_000)?.data : undefined;
   return policy.stack.resources.filter(r => r.kind === "budget").map(r => {
     const source = `${r.from.root}/${r.from.pattern}`;
     const selector = JSON.stringify(r.from);
@@ -98,9 +101,11 @@ export function scanBudgets(reuse = false) {
     // launchd publishes the complete batch after the last directory finishes.
     // Don't start a competing multi-minute du while its successor is pending.
     const timedOut=cached?.error==="scan timed out";
-    if (reuse && age >= 0 && (age < (state.active ? 900_000 : 300_000) || timedOut) && cached?.source === JSON.stringify(r.from) &&
+    const display=reuse ? recentFolders?.find(b=>b.name===r.name && b.source===source) : undefined;
+    if (display?.measuredAt && display.measuredAt>(cached?.measuredAt??0) && Date.now()-display.measuredAt<300000 &&
+        display.used!=null && display.matched!=null) return result(display.used,display.matched,display.measuredAt);
+    if (reuse && age >= 0 && age < (state.active ? 900_000 : 300_000) && cached?.source === JSON.stringify(r.from) &&
         cached.used != null && cached.matched != null) return result(cached.used,cached.matched,cached.measuredAt,timedOut);
-    if (reuse && timedOut) return {...base,status:"Scan timed out",used:null,limit:null,matched:null};
     try {
       const row = plan({ ...policy.stack, resources: [r] }).rows[0];
       if (row.kind !== "budget") throw new Error("Not a budget");
@@ -112,19 +117,31 @@ export function scanBudgets(reuse = false) {
 export function scanArchive() {
   const state = inspect(true);
   const extras=state.mode==="target" ? automaticRoutes() : [];
-  const rule = policy.downloads ?? extras[0];
+  const jobs=state.mode==="target" ? extraJobs() : [];
+  const additional=jobs.length>0;
+  const first=jobs[0];
+  const rule = policy.downloads ?? extras[0] ?? (first && {
+    ...location(first==="zips"?"ZIPs":first==="cap"?"Cap":"Ableton"),
+    olderThan:`${rules()[first]!.hours}h`,files:[first==="zips"?"*.zip":first==="cap"?"*.cap":"* Temp Project"]});
   const cloud = rule ? quota() : null;
   let eligible: number | null = null, count: number | null = null, conflicts: number | null = null;
   let fit: ReturnType<typeof fitQuota> | null = null;
   let queue:ReturnType<typeof inspectQueue>|undefined;
+  const queues:Record<string,{count:number;potential:number}>={};
+  let unavailable:string[]=[];
   if (rule) {
     try {
       if (policy.downloads) queue = inspectQueue();
       const primary=queue?.plan ?? select([],false);
-      const p = extras.length ? targetQueue(primary) : {...primary,unavailable:[]};
-      if (p.unavailable.length && !p.count) throw new Error("Budget inventory unavailable");
+      const p = extras.length || additional ? targetQueue(primary) : {...primary,unavailable:[]};
+      unavailable=p.unavailable;
+      for (const item of p.items) {
+        const group=queues[item.folder??"Downloads"]??={count:0,potential:0};
+        group.count++;
+        group.potential+=item.allocated;
+      }
       eligible = p.potential; count = p.count; conflicts = p.conflicts;
-      if (cloud !== null) fit = fitQuota(p.items,cloud);
+      if (cloud !== null) fit = fitQuota(p.items,cloud,additional || extras.length>0);
     } catch { /* Leave the inventory unknown, rather than claiming there are no candidates. */ }
   }
   const transfers = evidence(queue?.conflicts ?? new Set());
@@ -136,7 +153,8 @@ export function scanArchive() {
     : { maximum: 0, residual: gap, bound: "No archive rule" };
   const progress = runProgress(state);
   return { at: Date.now(), active, mode, free, target, gap, reserved, pausedUntil, nextBatch,
-    cloud, route, eligible, count, conflicts, fit, transfers, progress, breakdown:extras.length ? undefined : queue?.breakdown,
+    cloud, route, eligible, count, conflicts, fit, transfers, progress, queues, unavailable, multiple:additional || extras.length>0,
+    breakdown:queue?.breakdown,
     activity: activity(state,eligible), ...estimate };
 }
 export function budgetActions() {

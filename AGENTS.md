@@ -84,12 +84,17 @@ or install a cloud account.
   pins, upload, move, restore or delete files as part of setup. Don't commit
   personal rules, scan output, history or paths.
 - Show the estimate and ask before activation.
-- Only direct `.mov` / `.mp4` videos older than 30 days qualify. Downloads
+- For video rules, only direct `.mov` / `.mp4` videos older than 30 days qualify. Downloads
   uses `mac.archive`. Desktop and Movies use a budget with `onOver` and a
   matching iCloud Drive/Room subfolder. Draft new budget archives with
   `mode:"review"`. Use `kind:"review"` for app-managed resources. See
   [folder actions](README.md#folder-actions) and confirm the exact rule
   and mode before enabling it. A running service reloads its config.
+- Inspect any existing `management.local.json` separately. Start new cleanup,
+  ZIP and project rules in `review` only. See [fixed scopes and age floors](README.md#automatic-cleanup-and-project-archives).
+  Use `node cli.ts maintenance --json` for cleanup estimates. Deletion is
+  permanent. A recovery proposal, overage or idle service is not approval.
+  Keep the local management file and project receipts private.
 
 For development, run `pnpm check` on macOS. Use a temporary checkout and
 isolated home for setup tests, never a personal Downloads folder.
