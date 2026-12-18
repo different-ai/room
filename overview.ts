@@ -183,7 +183,7 @@ type ViewOptions = {
   last?:{name:string; bytes:number; at:string};
 };
 
-function transferRows(a:Overview,width:number,options:ViewOptions):Row[] {
+export function transferRows(a:Overview,width:number,options:ViewOptions):Row[] {
   if (a.route===null && !moving(a)) return [[p("No archive rule configured",muted)]];
   const rows:Row[]=[];
   const active=moving(a);
