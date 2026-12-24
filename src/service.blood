@@ -29,7 +29,13 @@ fn start(h: Home) needs { Mac } fails { Stop } {
 <key>StandardErrorPath</key><string>${xml(h.file("error.log"))}</string>
 </dict></plist>
 """)?
-    let _ = tool("/bin/launchctl", ["bootstrap", domain(), plist(h)], 30)?
+    // launchd needs a moment to let go of the job this replaces.
+    for i in 0..10 {
+        let on = try { let _ = tool("/bin/launchctl", ["bootstrap", domain(), plist(h)], 30)?; true } catch { Stop { .. } => false }
+        if on { return }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    fail Stop { why: "macOS did not accept the background job. Try room start again" }
 }
 fn stop(h: Home) needs { Mac } fails { Stop } {
     let fd = hold(h, "lock")?

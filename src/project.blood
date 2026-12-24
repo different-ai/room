@@ -142,9 +142,12 @@ fn project_candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac
         let top = "$root/$n"
         if !matches_project(folder, top) { continue() }
         if open.contains(top) || pinned(h, folder, "$n.zip") { q.keep(r, "in use or pinned", 0); continue() }
-        let t = try { walk(h, top, cutoff, .Project, marked)? } catch { Stop { why } => { q.keep(r, if why == "recent" { "used too recently" } else { why }, size_up(top, now() + 30 * 1_000_000_000).own); continue() } }
+        // Packing an original reads it, so one with a finished package is judged by its last change.
+        let left = stored_copy(h, folder, "$n.zip").is_some()
+        let t = try { walk(h, top, if left { 0x7fff_ffff_ffff_ffff } else { cutoff }, .Project, marked)? } catch { Stop { why } => { q.keep(r, if why == "recent" { "used too recently" } else { why }, size_up(top, now() + 30 * 1_000_000_000).own); continue() } }
+        if left && t.parts.any({ p => p.info.kind == .File && std.num.max(p.info.modified, p.info.born) >= cutoff }) { q.keep(r, "changed recently", t.private); continue() }
         if t.private < 50_000_000 { q.keep(r, "small", t.private); continue() }
-        if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { q.conflicts += 1; q.keep(r, "same name already in iCloud", t.private); continue() }
+        if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { if !left { q.conflicts += 1; q.keep(r, "same name already in iCloud", t.private); continue() } }
         let alone = try { standalone(h, folder, top, t.parts)?; "" } catch { Stop { why } => why }
         if !alone.is_empty() { q.keep(r, alone, t.private); continue() }
         q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: "$n.zip", bytes: t.bytes, private: t.private, used: info(top)?.modified, identity: state_hash(t.parts) })
@@ -152,6 +155,18 @@ fn project_candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac
     if snapshots()? != before { fail Stop { why: "disk snapshots changed while checking" } }
 }
 
+/// A checked package of this very project that is safe in iCloud while its original is still here,
+/// because the last look before removing it found something in use.
+fn stored_copy(h: Home, folder: str, name: str) -> Option<Moved> needs { Mac } {
+    for m in moves(h) {
+        if m.state != "stored" || m.folder != folder || m.name != name { continue() }
+        let r = load<Receipt>(h.file("project-${m.id}.json")) ?? Receipt { name: "", kind: "", tree: "", sha: "" }
+        let p = "${cloud_of(h, folder)}/$name"
+        let good = r.name == name && r.kind == folder && r.sha == m.hash && cloud_flag(p, "IsUploadedKey") == Option.Some(true) && cloud_flag(p, "HasUnresolvedConflictsKey") == Option.Some(false) && (try { info(p)?.size == m.bytes } catch { Stop { .. } => false })
+        return if good { .Some(Moved { id: m.id.clone(), name: m.name.clone(), folder: m.folder.clone(), bytes: m.bytes, hash: m.hash.clone(), state: m.state.clone(), at: m.at }) } else { .None }
+    }
+    .None
+}
 fn staging(h: Home, folder: str) -> str needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
     make_folder(h.file("staging"))?
     let dir = h.file("staging/$folder")
@@ -196,6 +211,12 @@ fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { S
     make_folder(work)?
     // Only folders Room made in this run are ever removed whole.
     defer { drop_work(work) }
+    if stored_copy(h, i.folder, i.name) is .Some(m) {
+        let r = load<Receipt>(h.file("project-${m.id}.json"))
+        if (r ?? Receipt { name: "", kind: "", tree: "", sha: "" }).tree != expected { fail Stop { why: "iCloud has an older version of this project" } }
+        retire(h, i, goal, top, expected, m, work)?
+        return
+    }
     let zip = "$work/${i.name}"
     let _ = tool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", "--zlibCompressionLevel", "0", top.clone(), zip.clone()], 3600)?
     unpack(h, zip, "$work/test", name, expected)?
@@ -206,20 +227,33 @@ fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { S
     save(h.file("project-${n.id}.json"), std.json.encode(Receipt { name: i.name.clone(), kind: i.folder.clone(), tree: expected.clone(), sha: sha.clone(), bytes: i.bytes }))?
     if send(h, zip, i.folder, packed.identity(), mut n)? != sha { fail Stop { why: "the package changed" } }
 
-    // The cloud copy is confirmed. Look at the original one last time, then set it aside whole.
+    retire(h, i, goal, top, expected, Moved { id: n.id.clone(), name: i.name.clone(), folder: i.folder.clone(), bytes: packed.size, hash: sha, state: "", at: 0 }, work)?
+}
+/// The cloud copy is confirmed. Looks at the original one last time, sets it aside whole, compares
+/// it with the package again and only then removes it.
+fn retire(h: Home, i: Item, goal: u64, top: str, expected: str, m: Moved, work: str) needs { Mac } fails { Stop } {
+    let marked = pins(h)?
     app_closed(i.folder)?
     let live = read_config(h)?
     if live.automatic(i.rule).is_none() || !wanted(h, goal) || pinned(h, i.folder, i.name) { fail Stop { why: "no longer needed; the original stays" } }
     let last = walk(h, top, 0x7fff_ffff_ffff_ffff, .Project, marked)?
-    if state_hash(last.parts) != i.identity || tree_hash(top, last.parts)? != expected || open_paths()?.contains(top) { fail Stop { why: "changed during the upload; the original stays" } }
+    if state_hash(last.parts) != i.identity || tree_hash(top, last.parts)? != expected || !settled(top)? { fail Stop { why: "changed during the upload; the original stays" } }
     let aside = "$work/original"
     move_exclusive(top, aside)?
     let moved = walk_plain(aside)?
-    let same = try { tree_hash(aside, moved)? == expected && moved.len() == last.parts.len() && !open_paths()?.contains(aside) } catch { Stop { .. } => false }
-    if !same { move_exclusive(aside, top)?; fail Stop { why: "changed at the last moment; the original stays" } }
+    let same = try { tree_hash(aside, moved)? == expected && moved.len() == last.parts.len() && settled(aside)? } catch { Stop { .. } => false }
+    if !same { move_exclusive(aside, top)?; fail Stop { why: "something kept it open; the original stays for now" } }
     remove_listed(aside, moved)?
-    let row = Entry { at: "", id: n.id.clone(), event: "", name: i.name.clone(), folder: i.folder.clone(), bytes: packed.size, hash: sha }
+    let row = Entry { at: "", id: m.id.clone(), event: "", name: m.name.clone(), folder: m.folder.clone(), bytes: m.bytes, hash: m.hash.clone() }
     log(h, mut row, "released")?
+}
+/// Nobody has it open. Spotlight looks at anything that moves, so a brief visitor gets a minute.
+fn settled(path: str) -> bool needs { Mac } fails { Stop } {
+    for _ in 0..12 {
+        if !open_paths()?.contains(path) { return true }
+        std.sys.Clock.sleep(std.time.millis(5000))
+    }
+    false
 }
 fn drop_work(work: str) needs { std.sys.Fs, std.sys.FsSys } {
     // An original that is still set aside is never removed here.

@@ -86,6 +86,20 @@ fn both_ways(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
     expect(moves(h).all({ m => m.state == "restored" }), "the journal records the return")?
     std.sys.Stdio.eprintln("  ← this Mac   both back, byte for byte                                 ${seconds(now() - t1)}")
 
+    // An interrupted finish: the package is in iCloud and the original is still here.
+    let pack = moves(h).find_index({ m => m.folder == "Ableton" }) ?? 0
+    let all = moves(h)
+    let m = all.remove(pack) ?? { fail Stop { why: "no project in the journal" } }
+    let row = Entry { at: "", id: m.id.clone(), event: "", name: m.name.clone(), folder: m.folder.clone(), bytes: m.bytes, hash: m.hash.clone() }
+    log(h, mut row, "stored")?
+    set_pin(h, m.folder, m.name, false)?
+    age(project)?
+    run(h)?
+    expect(!there(project)? && moves(h).any({ x => x.id == m.id && x.state == "released" }), "an interrupted finish is completed (${latest(h).note})")?
+    let _ = restore(h, m.id)?
+    expect(tree_hash(project, walk_plain(project)?)? == whole, "and the project still comes back identical")?
+    std.sys.Stdio.eprintln("  ↻ finished   an original left behind by an interrupted pass")
+
     age("${h.user}/Downloads")?
     age(project)?
     run(h)?
