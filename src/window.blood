@@ -48,10 +48,12 @@ fn gather(h: Home) -> Facts needs { Mac } {
     f.older = !f.on && running()
     f
 }
-/// Folder sizes age. The window refreshes them itself when nothing else has for ten minutes.
+/// Folder sizes age. The window and the background job share one set and refresh it every half hour,
+/// because reading every folder takes longer than a pass does.
 fn refresh_sizes(h: Home) needs { Mac } {
     let rs = readings(h)
-    let fresh = !rs.is_empty() && rs.all({ r => r.at + 600_000 > now_ms() })
+    let known = try { read_config(h)?.folders.all({ w => rs.any({ r => r.name == w.name }) }) } catch { Stop { .. } => true }
+    let fresh = known && !rs.is_empty() && rs.all({ r => r.at + 1_800_000 > now_ms() })
     if !fresh { try { let _ = measure_all(h, read_config(h)?)? } catch { Stop { why } => { let _ = why } } }
 }
 fn perform(h: Home, t: Task) -> str needs { Mac, std.tasks.Tasks } {

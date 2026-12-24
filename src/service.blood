@@ -47,5 +47,5 @@ fn stop(h: Home) needs { Mac } fails { Stop } {
 fn tick(h: Home) needs { Mac } fails { Stop } {
     note_space(h, "", 0, 0)
     run(h)?
-    let _ = measure_all(h, read_config(h)?)?
+    refresh_sizes(h)
 }

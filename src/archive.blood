@@ -289,7 +289,7 @@ fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } f
         note_space(h, "", 0, 0)
     }
     if !wanted(h, goal) { return ("met", enough(h)) }
-    if !refused.is_empty() { return ("idle", "Left ${refused[0]}") }
+    if !refused.is_empty() { return ("idle", "Moved ${n.done} of ${q.items.len()}, more in a few minutes. Left ${refused[0]}") }
     if skipped > 0 { return ("blocked", "$skipped files do not fit in iCloud") }
     if !q.problems.is_empty() { return ("idle", q.problems[0].clone()) }
     ("idle", if n.done < q.items.len() && n.done > 0 { "Moved ${n.done} of ${q.items.len()}. The next check continues" } else if n.done > 0 { "Moved everything that qualifies" } else { "Nothing is safe to move right now" })
