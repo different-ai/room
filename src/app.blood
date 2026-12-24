@@ -1,25 +1,29 @@
 /// What the window knows and how it reacts. No drawing here, and no file access.
 namespace room
 
-@derive(Copy, Eq) enum Tab { Space, Moves, Rules }
-@derive(Copy, Eq) enum Act { Show(Tab), Play, Restart, Leave, Pause, Pick(u64), Bring(u64), Switch(u64) }
+@derive(Copy, Eq) enum Tab { Space, Activity, Rules }
+@derive(Copy, Eq) enum Act { Show(Tab), Play, Restart, Leave, Pause, Pick(u64), Bring(u64), Switch(u64), Filter(u64) }
 @derive(Copy, Eq) enum Msg { Move { x: f32, y: f32 }, Down { x: f32, y: f32 }, Up { x: f32, y: f32 }, Away, Wheel(f32), Step(i64), Do(Act) }
 /// Work the window hands to the background. It never edits a file itself.
 enum Task { Bring { id: str }, Pause(u64), Switch { id: str, on: bool } }
 
+/// One line in Activity: a file sent away or brought back, or a cleanup.
+struct Deed { at: i64, what: str, place: str, bytes: u64, state: str, id: str, away: bool, deleted: bool }
 struct Folder { name: str, used: u64, limit: u64, known: bool, note: str, problem: str }
 struct Facts {
-    free: u64 = 0, goal: u64 = 100_000_000_000, folders: Vec<Folder> = [], now: Now = Now {}, moves: Vec<Moved> = []
+    free: u64 = 0, goal: u64 = 100_000_000_000, folders: Vec<Folder> = [], now: Now = Now {}, deeds: Vec<Deed> = []
     points: Vec<Point> = [], marks: Vec<Mark> = [], rules: Vec<Rule> = [], reports: Vec<Report> = [], paused: u64 = 0, on: bool = false, older: bool = false, trouble: str = "", at: i64 = 0
 }
 struct Zone { at: ui.Rect, act: Act, label: str = "" }
 
-const END: f32 = 24.0
+const END: f32 = 28.0
+/// When the example turns from deleting to iCloud.
+const TURN: f32 = 4.4
 struct App {
     real: Facts, sample: Facts, demo: bool, only: bool, w: f32, h: f32
     tab: Tab = .Space, pick: u64 = 0, mx: f32 = -1.0, my: f32 = -1.0, scroll: f32 = 0.0
     time: f32 = 0.0, hold: bool = false, clock: f32 = 0.0, intro: f32 = 0.0, yaw: f32 = 0.0, grab: Option<f32> = .None, turned: f32 = 0.0, dragged: bool = false
-    free: f32 = -1.0, travel: f32 = 0.0, tasks: Vec<Task> = [], waiting: str = "", headless: bool = false
+    free: f32 = -1.0, travel: f32 = 0.0, tasks: Vec<Task> = [], waiting: str = "", filter: u64 = 0, sure: Option<u64> = .None, crumble: f32 = 0.0, crumbs: str = "", last: str = "", headless: bool = false
 }
 fn App.facts(a: App) -> view Facts { if a.demo { a.sample } else { a.real } }
 fn App.wide(a: App) -> f32 { a.w - (if a.w < 1120.0 { 296.0 } else { 344.0 }) }
@@ -27,10 +31,13 @@ fn App.wide(a: App) -> f32 { a.w - (if a.w < 1120.0 { 296.0 } else { 344.0 }) }
 // ---- the example
 
 /// How much of the example's 6 GB recording has left the Mac at this moment.
-fn App.gone(a: App) -> f32 { ease((a.time - 11.6) / 1.5) - ease((a.time - 19.3) / 1.2) }
-fn App.used(a: App, i: u64) -> f32 { let f = a.facts().folders[i]; let n = f.used.to_f32(); if a.demo && i == 0 { n - 6.0e9 * a.gone() } else { n } }
-fn App.free_now(a: App) -> f32 { if a.demo { 94.0e9 + 6.0e9 * a.gone() } else { a.free } }
-fn App.chapter(a: App) -> u64 { if a.time < 3.2 { 0 } else if a.time < 8.6 { 1 } else if a.time < 11.6 { 2 } else if a.time < 15.2 { 3 } else { 4 } }
+fn App.gone(a: App) -> f32 { let t = a.time - TURN; ease((t - 11.6) / 1.5) - ease((t - 19.3) / 1.2) }
+/// How much of the example's 2 GB of old build caches has been deleted.
+fn App.cleared(a: App) -> f32 { ease((a.time - 5.4) / 1.3) }
+fn App.used(a: App, i: u64) -> f32 { let f = a.facts().folders[i]; let n = f.used.to_f32(); if a.demo && i == 0 { n - 6.0e9 * a.gone() } else if a.demo && i == 1 { n - 2.0e9 * a.cleared() } else { n } }
+fn App.free_now(a: App) -> f32 { if a.demo { 92.0e9 + 2.0e9 * a.cleared() + 6.0e9 * a.gone() } else { a.free } }
+const CHAPTERS: [f32; 7] = [0.0, 3.0, 7.6, 13.0, 16.0, 19.6, 25.4]
+fn App.chapter(a: App) -> u64 { let c: u64 = 0; for i in 1..6 { if a.time >= CHAPTERS[i] { c = i } }; c }
 
 fn App.camera(a: App) -> Camera {
     let left = a.wide()
@@ -59,14 +66,16 @@ fn App.blocks(a: App) -> Vec<Block> {
         out.push(Block { folder: i, x: r.x + gap, z: r.y + gap, w: r.w - 2.0 * gap, d: r.h - 2.0 * gap, y: 0.0, h: std.num.max(0.02, stand(a.used(i), f.folders[i].limit.to_f32()) * rise), tint: CALM[k % 6], focus: lit, kind: 0 })
     }
     if a.parcel(out) is .Some(p) { out.push(p) }
+    for c in a.crumbling(out) { out.push(c) }
     out
 }
 /// The file in flight. Nothing is drawn unless something really is moving, or the example says so.
 fn App.parcel(a: App, blocks: [Block]) -> Option<Block> {
     let f = a.facts()
+    let t = a.time - TURN
     let (s, seen): (f32, bool) = if a.demo {
-        if a.time < 15.2 { (0.06 * ease((a.time - 1.2) / 1.2) + 0.78 * ease((a.time - 3.2) / 5.0) + 0.16 * ease((a.time - 10.6) / 1.1), a.time > 1.2 && a.time < 11.7) } else { (1.0 - ease((a.time - 15.4) / 4.0), a.time > 15.4 && a.time < 19.4) }
-    } else { (a.travel, !f.now.name.is_empty()) }
+        if t < 15.2 { (0.84 * ease((t - 3.0) / 5.2) + 0.16 * ease((t - 10.6) / 1.1), t > 3.0 && t < 11.7) } else { (1.0 - ease((t - 15.4) / 4.0), t > 15.4 && t < 19.4) }
+    } else { (a.travel, !f.now.name.is_empty() && f.now.stage != "Deleting") }
     if !seen { return .None }
     let home: Option<Block> = .None
     for b in blocks { if a.demo && b.folder == 0 || (!a.demo && f.folders[b.folder].name.contains(f.now.folder)) { home = .Some(b) } }
@@ -76,7 +85,27 @@ fn App.parcel(a: App, blocks: [Block]) -> Option<Block> {
     let size: f32 = 0.86 * (1.0 - 0.9 * ease((s - 0.93) / 0.07))
     let z = if s < 0.86 { mix(from.z, 1.35, s / 0.86) } else { mix(1.35, -1.6, (s - 0.86) / 0.14) }
     let y = mix(from.y + 0.05, 0.35, s) + 1.55 * std.f32.sin(3.14159 * std.num.clamp(s, 0.0, 1.0)) + bob
-    .Some(Block { folder: 0, x: mix(from.x, 12.9, s) - size * 0.5, z: z - size * 0.5, w: size, d: size, y, h: size * 0.8, tint: if a.demo && a.time < 8.6 { HOT } else { 0x6db4ff }, focus: 0.0, kind: 1 })
+    .Some(Block { folder: 0, x: mix(from.x, 12.9, s) - size * 0.5, z: z - size * 0.5, w: size, d: size, y, h: size * 0.8, tint: if a.demo && t < 8.6 { HOT } else { 0x6db4ff }, focus: 0.0, kind: 1 })
+}
+/// Something being deleted: it lifts, breaks into pieces and is gone. It never goes near the door.
+fn App.crumbling(a: App, blocks: [Block]) -> Vec<Block> {
+    let p = a.breaking()
+    let out: Vec<Block> = []
+    if p <= 0.0 || p >= 1.0 { return out }
+    let from = a.crumble_at(blocks)
+    let apart = ease((p - 0.38) / 0.62)
+    for i in 0..8 {
+        let (dx, dy, dz): (f32, f32, f32) = (if i % 2 == 0 { -1.0 } else { 1.0 }, if (i / 2) % 2 == 0 { -1.0 } else { 1.0 }, if i / 4 == 0 { -1.0 } else { 1.0 })
+        let size = 0.40 * (1.0 - apart * (0.86 + 0.02 * i.to_f32()))
+        let far = 0.21 + apart * (0.42 + 0.06 * (i % 3).to_f32())
+        out.push(Block { folder: 0, x: from.x + dx * far - size * 0.5, z: from.z + dz * far - size * 0.5, w: size, d: size, y: from.y + 0.75 * ease(p / 0.38) + 0.21 + dy * far * 0.8 - 0.35 * apart * apart, h: size, tint: 0x4b535d, focus: 0.0, kind: 1 })
+    }
+    out
+}
+fn App.breaking(a: App) -> f32 { if a.demo { (a.time - 3.4) / 3.2 } else { a.crumble } }
+fn App.crumble_at(a: App, blocks: [Block]) -> V3 {
+    for b in blocks { if b.kind == 0 && (if a.demo { b.folder == 1 } else { a.facts().folders[b.folder].name == a.crumbs }) { return V3 { x: b.x + b.w * 0.5, y: b.h, z: b.z + b.d * 0.5 } } }
+    V3 { x: 9.75, y: 0.0, z: 7.6 }
 }
 fn App.hovered(a: App) -> Option<u64> {
     if a.tab != .Space { return .None }
@@ -94,8 +123,8 @@ fn App.zones(a: App) -> Vec<Zone> {
     let x: f32 = if a.headless || a.only { 118.0 } else { 178.0 }
     if !a.only {
         out.push(Zone { at: ui.Rect.new(x, 18.0, 64.0, 28.0), act: .Show(.Space), label: "Space" })
-        out.push(Zone { at: ui.Rect.new(x + 66.0, 18.0, 66.0, 28.0), act: .Show(.Moves), label: "Moves" })
-        out.push(Zone { at: ui.Rect.new(x + 134.0, 18.0, 60.0, 28.0), act: .Show(.Rules), label: "Rules" })
+        out.push(Zone { at: ui.Rect.new(x + 66.0, 18.0, 78.0, 28.0), act: .Show(.Activity), label: "Activity" })
+        out.push(Zone { at: ui.Rect.new(x + 146.0, 18.0, 60.0, 28.0), act: .Show(.Rules), label: "Rules" })
     }
     let r = a.w - 28.0
     if a.demo {
@@ -108,18 +137,35 @@ fn App.zones(a: App) -> Vec<Zone> {
     if a.tab == .Space {
         let left = a.wide() + 8.0
         for i in a.first()..a.first() + a.rows() { out.push(Zone { at: ui.Rect.new(left, 112.0 + 33.0 * (i - a.first()).to_f32(), a.w - left - 18.0, 33.0), act: .Pick(i) }) }
-    } else if a.tab == .Moves {
-        for i in 0..a.real.moves.len() {
-            let y = 168.0 + 46.0 * i.to_f32() - a.scroll
-            if y < 150.0 || y > a.h - 46.0 { continue() }
-            if a.real.moves[i].away() && a.waiting.is_empty() { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 96.0, y + 8.0, 96.0, 30.0), act: .Bring(i), label: "Bring back" }) }
+    } else if a.tab == .Activity {
+        let names: [str; 3] = ["Everything", "In iCloud", "Deleted"]
+        let at: [f32; 4] = [0.0, 98.0, 184.0, 262.0]
+        for i in 0..3 { out.push(Zone { at: ui.Rect.new(26.0 + at[i], 136.0, at[i + 1] - at[i] - 6.0, 28.0), act: .Filter(i), label: names[i].clone() }) }
+        let list = a.shown()
+        for k in 0..list.len() {
+            let y = LIST + 46.0 * k.to_f32() - a.scroll
+            if y < LIST - 20.0 || y > a.h - 46.0 { continue() }
+            if a.real.deeds[list[k]].away && a.waiting.is_empty() { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 96.0, y + 8.0, 96.0, 30.0), act: .Bring(list[k]), label: "Bring back" }) }
         }
     } else {
-        for i in 0..a.real.rules.len() { let y = 168.0 + 54.0 * i.to_f32() - a.scroll; if y > 140.0 && y < a.h - 30.0 { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 46.0, y + 13.0, 46.0, 27.0), act: .Switch(i) }) } }
+        for (i, y) in a.rule_rows() { if y > 140.0 && y < a.h - 30.0 { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 46.0, y + 13.0, 46.0, 27.0), act: .Switch(i) }) } }
     }
     out
 }
-fn App.reach(a: App) -> f32 { match a.tab { .Space => 0.0, .Moves => std.num.max(0.0, 46.0 * a.real.moves.len().to_f32() + 200.0 - a.h), .Rules => std.num.max(0.0, 54.0 * a.real.rules.len().to_f32() + 200.0 - a.h) } }
+const LIST: f32 = 184.0
+/// The lines the chosen filter lets through.
+fn App.shown(a: App) -> Vec<u64> { [i for i in 0..a.real.deeds.len() if a.filter == 0 || (a.filter == 1 && a.real.deeds[i].away) || (a.filter == 2 && a.real.deeds[i].deleted)] }
+/// Rules that send files away come first, then the ones that delete, each group under its heading.
+fn App.rule_rows(a: App) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let y = 188.0 - a.scroll
+    for away in [true, false] {
+        for i in 0..a.real.rules.len() { if archives(a.real.rules[i].id) == away { out.push((i, y)); y += 54.0 } }
+        y += 62.0
+    }
+    out
+}
+fn App.reach(a: App) -> f32 { match a.tab { .Space => 0.0, .Activity => std.num.max(0.0, 46.0 * a.shown().len().to_f32() + LIST + 30.0 - a.h), .Rules => std.num.max(0.0, 54.0 * a.real.rules.len().to_f32() + 290.0 - a.h) } }
 
 fn App.act(mut a: App, msg: Msg) {
     match msg {
@@ -135,14 +181,22 @@ fn App.act(mut a: App, msg: Msg) {
         .Wheel(d) => a.scroll = std.num.clamp(a.scroll + d, 0.0, a.reach())
         .Step(d) => { let n = a.facts().folders.len().to_i64(); if n > 0 { a.pick = ((a.pick.to_i64() + d + n) % n).to_u64() } }
         .Do(act) => match act {
-            .Show(t) => { if !a.only { a.tab = t; a.scroll = 0.0; if t != .Space { a.demo = false } } }
+            .Show(t) => { if !a.only { a.tab = t; a.scroll = 0.0; a.sure = .None; if t != .Space { a.demo = false } } }
             .Play => { if a.time >= END || !a.demo { a.act(.Do(.Restart)) } else { a.hold = !a.hold } }
             .Restart => { a.demo = true; a.tab = .Space; a.time = 0.0; a.hold = false; a.pick = 0 }
             .Leave => { if !a.only { a.demo = false; a.pick = 0 } }
             .Pause => a.tasks.push(.Pause(if a.real.paused > 0 { 0 } else { 1 }))
             .Pick(i) => a.pick = i
-            .Bring(i) => { let id = a.real.moves[i].id.clone(); a.waiting = id.clone(); a.tasks.push(.Bring { id }) }
-            .Switch(i) => { a.real.rules[i].mode = if a.real.rules[i].mode == "automatic" { "review" } else { "automatic" }; a.tasks.push(.Switch { id: a.real.rules[i].id.clone(), on: a.real.rules[i].mode == "automatic" }) }
+            .Bring(i) => { let id = a.real.deeds[i].id.clone(); a.waiting = id.clone(); a.tasks.push(.Bring { id }) }
+            .Filter(i) => { a.filter = i; a.scroll = 0.0 }
+            .Switch(i) => {
+                let on = a.real.rules[i].mode != "automatic"
+                // Deleting cannot be undone, so switching that on takes a second click.
+                if on && !archives(a.real.rules[i].id) && a.sure != Option.Some(i) { a.sure = .Some(i); return }
+                a.sure = .None
+                a.real.rules[i].mode = if on { "automatic" } else { "review" }
+                a.tasks.push(.Switch { id: a.real.rules[i].id.clone(), on })
+            }
         }
     }
 }
@@ -156,7 +210,10 @@ fn App.advance(mut a: App, dt: f32) -> bool {
     if a.free < 0.0 { a.free = goal }
     let shift = std.f32.abs(goal - a.free) > 4.0e6
     a.free = if shift { mix(a.free, goal, std.num.min(1.0, dt * 3.0)) } else { goal }
-    let moving = !a.real.now.name.is_empty()
+    // A deletion can be over between two frames, so its picture always plays to the end.
+    if a.real.now.stage == "Deleting" && a.real.now.id != a.last && a.crumble <= 0.0 { a.last = a.real.now.id.clone(); a.crumbs = a.real.now.folder.clone(); a.crumble = 0.01 }
+    if a.crumble > 0.0 { a.crumble += dt / 1.8; if a.crumble >= 1.0 { a.crumble = 0.0 } }
+    let moving = !a.real.now.name.is_empty() || a.crumble > 0.0
     let aim: f32 = match a.real.now.stage { "Checking" => 0.05, "Uploading" => 0.80, "Verifying" => if a.real.now.back { 0.45 } else { 0.90 }, "Freeing space" => 1.0, "Downloading" => 0.80, _ => if a.real.now.back { 1.0 } else { 0.0 } }
     a.travel = if moving { mix(a.travel, aim, std.num.min(1.0, dt * 1.3)) } else if a.real.now.back { 1.0 } else { 0.0 }
     settling || shift || moving
@@ -166,7 +223,7 @@ fn App.advance(mut a: App, dt: f32) -> bool {
 fn example() -> Facts {
     let rows: [(str, u64, u64, str); 8] = [
         ("Movies", 42, 30, "Recordings older than 30 days go to iCloud Drive.")
-        ("Build caches", 28, 18, "An open build still uses these, so Room leaves them alone.")
+        ("Build caches", 28, 18, "Unused caches are deleted after 3 days. Open builds keep theirs.")
         ("Virtual machines", 36, 50, "Only the app that made these disks may change them.")
         ("Design library", 22, 30, "Room only watches this folder.")
         ("Projects", 18, 24, "Pinned. Room never moves them.")
@@ -175,8 +232,8 @@ fn example() -> Facts {
         ("App data", 6, 10, "Room only watches this folder.")
     ]
     let folders = [Folder { name: f.0.clone(), used: f.1 * 1_000_000_000, limit: f.2 * 1_000_000_000, known: true, note: f.3.clone(), problem: "" } for f in rows]
-    let points = [Point { at: (i.to_i64() - 336) * 1800 * 1_000_000_000, free: (112.0e9 - i.to_f32() * 69.9e6 + 1.1e9 * std.f32.sin(i.to_f32() / 15.0) + 0.4e9 * std.f32.cos(i.to_f32() / 4.1) + (if i > 170 { 5.5e9 } else { 0.0 })).to_u64() } for i in 0..337]
+    let points = [Point { at: (i.to_i64() - 336) * 1800 * 1_000_000_000, free: (112.0e9 - i.to_f32() * 75.9e6 + 1.1e9 * std.f32.sin(i.to_f32() / 15.0) + 0.4e9 * std.f32.cos(i.to_f32() / 4.1) + (if i > 170 { 5.5e9 } else { 0.0 })).to_u64() } for i in 0..337]
     let last = points.len() - 1
-    points[last].free = 94_000_000_000
-    Facts { free: 94_000_000_000, folders: move folders, points: move points, marks: [Mark { at: -166 * 1800 * 1_000_000_000, what: "Build caches cleared", bytes: 5_500_000_000 }], on: true }
+    points[last].free = 92_000_000_000
+    Facts { free: 92_000_000_000, folders: move folders, points: move points, marks: [Mark { at: -166 * 1800 * 1_000_000_000, what: "Build caches deleted", bytes: 5_500_000_000 }], on: true }
 }

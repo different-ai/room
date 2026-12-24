@@ -170,13 +170,21 @@ test "pointing at a block picks the folder it stands for" {
 }
 test "clicks do what their labels say" {
     let a = sample_app()
-    a.real.moves.push(Moved { id: "m1", name: "clip.mov", folder: "Downloads", bytes: 5, hash: "", state: "released", at: 0 })
+    a.real.deeds.push(Deed { at: 1, what: "Build caches", place: "2 items", bytes: 5, state: "Deleted for good", id: "", away: false, deleted: true })
+    a.real.deeds.push(Deed { at: 0, what: "clip.mov", place: "from Downloads", bytes: 5, state: "In iCloud", id: "m1", away: true, deleted: false })
     a.real.rules.push(Rule { id: "temp", mode: "automatic", hours: 72 })
     click(mut a, .Pick(3)); assert a.pick == 3
     click(mut a, .Pause); assert a.tasks.len() == 1 && a.tasks[0] is .Pause(1)
     click(mut a, .Show(.Rules)); click(mut a, .Switch(0)); assert a.tasks[1] is .Switch { on: false, .. }
-    click(mut a, .Show(.Moves)); click(mut a, .Bring(0))
-    assert a.tasks[2] is .Bring { .. } && a.waiting == "m1"
+    // Letting a rule delete takes two clicks. Stopping it took one.
+    click(mut a, .Switch(0)); assert a.tasks.len() == 2 && a.real.rules[0].mode == "review"
+    click(mut a, .Switch(0)); assert a.tasks[2] is .Switch { on: true, .. }
+    click(mut a, .Show(.Activity))
+    // What was deleted has no way back, and does not pretend to.
+    assert !a.zones().any({ z => z.act == .Bring(0) })
+    click(mut a, .Filter(2)); assert a.shown().len() == 1 && !a.zones().any({ z => z.act is .Bring(_) })
+    click(mut a, .Filter(1)); click(mut a, .Bring(1))
+    assert a.tasks[3] is .Bring { .. } && a.waiting == "m1"
     // A second restore cannot start while the first is running.
     assert !a.zones().any({ z => z.act is .Bring(_) })
     click(mut a, .Restart); assert a.demo && a.tab == .Space
@@ -193,7 +201,7 @@ fn click(mut a: App, act: Act) needs { std.test.Asserts } {
 test "the example frees space only after the copy is checked, and again gives it up on the way back" {
     let a = sample_app()
     a.demo = true
-    for (t, free) in [(0.0f32, 94.0f32), (8.0, 94.0), (11.5, 94.0), (14.0, 100.0), (18.9, 100.0), (22.0, 94.0)] { a.time = t; assert std.f32.abs(a.free_now() / 1.0e9 - free) < 0.01 }
+    for (t, free) in [(0.0f32, 92.0f32), (5.0, 92.0), (7.4, 94.0), (12.4, 94.0), (15.9, 94.0), (18.4, 100.0), (23.3, 100.0), (26.4, 94.0)] { a.time = t; assert std.f32.abs(a.free_now() / 1.0e9 - free) < 0.01 }
 }
 test "nothing flies through a quiet room" {
     let a = sample_app()
@@ -201,4 +209,16 @@ test "nothing flies through a quiet room" {
     a.real.now.name = "clip.mov"
     a.real.now.stage = "Uploading"
     assert a.blocks().any({ b => b.kind == 1 })
+}
+test "a deletion breaks apart where it was and never flies to iCloud" {
+    let a = sample_app()
+    a.real.now = Now { id: "d1", name: "~/repo/app/.next/cache", folder: "Build caches", stage: "Deleting" }
+    let _ = a.advance(0.05)
+    // The engine is already done, but the picture plays to its end.
+    a.real.now = Now {}
+    for _ in 0..12 { let _ = a.advance(0.05) }
+    let bits = a.blocks().filter({ b => b.kind == 1 })
+    assert bits.len() == 8 && bits.all({ b => b.x < 9.5 })
+    for _ in 0..40 { let _ = a.advance(0.05) }
+    assert !a.blocks().any({ b => b.kind == 1 })
 }

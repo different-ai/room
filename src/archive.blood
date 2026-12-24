@@ -248,7 +248,7 @@ fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } f
     if paused_until(h) > 0 { return ("paused", "Paused") }
     if free_space(h.user) >= goal { return ("met", "Goal reached") }
     tell(h, mut n, "working", "Looking for things that can be made again")?
-    let _ = clean_all(h, c, goal, true)
+    let _ = clean_all(h, c, goal, true, mut n)
     if !wanted(h, goal) { return ("met", "Goal reached") }
     tell(h, mut n, "working", "Looking for files to archive")?
     let q = queue(h, c, false)

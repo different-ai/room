@@ -10,6 +10,7 @@ Room keeps space free on your Mac.
   room plan            What each rule would do now, without doing it
   room run             Do it once, now
   room moves           Files Room sent to iCloud
+  room deleted         What Room deleted in the last 30 days
   room back <id>       Bring one back (or: last)
   room pin <path>      Never touch this. Undo with: room unpin <path>
   room pause [hours]   Stop acting for a while. Undo with: room resume
@@ -48,6 +49,7 @@ fn plan(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
     let goal = parse_size(c.keepFree)?
     say("${size(free_space(h.user))} free of a ${size(goal)} goal. This is a preview: nothing moves.\n")
     let q = queue(h, c, true)
+    let none = Now {}
     for r in c.rules {
         if archives(r.id) {
             let count: u64 = 0
@@ -55,7 +57,7 @@ fn plan(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
             for i in q.items { if i.rule == r.id { count += 1; bytes += i.private } }
             say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if count == 0 { "nothing qualifies" } else { "$count to iCloud, ${size(bytes)}" }}")
         } else {
-            let x = clean(h, c, r, goal, false)
+            let x = clean(h, c, r, goal, false, mut none)
             say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if x.items > 0 { "${x.items} to delete, ${size(x.bytes)}" } else { "nothing qualifies" }}${if x.kept > 0 { " · ${x.kept} kept (${x.note})" } else if !x.note.is_empty() { " · ${x.note}" } else { "" }}")
         }
     }
@@ -71,6 +73,11 @@ fn list_moves(h: Home) needs { Mac, std.sys.Stdio } {
         shown += 1
     }
     if shown == 0 { say("Room has not moved anything yet.") }
+}
+fn list_deleted(h: Home) needs { Mac, std.sys.Stdio } {
+    let all = deletions(h, 30)
+    for d in all { say("  ${std.time.format_date(std.time.civil_from_days(d.at / DAY))}  ${pad(size(d.bytes), 9)} ${pad(rule_title(d.id), 24)} ${count(d.items)}${if d.id == "colima" { ", shrunk" } else { "" }}") }
+    say(if all.is_empty() { "Room has not deleted anything in the last 30 days." } else { "\nDeleted for good. Each of these can be made or downloaded again." })
 }
 /// Which pin a path stands for: a direct file in Downloads, Desktop or Movies, or a whole project.
 fn pin_target(h: Home, path: str) -> (str, str) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
@@ -90,6 +97,7 @@ fn command(h: Home, args: [str]) needs { Mac, std.sys.Stdio } fails { Stop } {
         "run" => { run(h)?; status(h)? }
         "tick" => tick(h)?
         "moves" => list_moves(h)
+        "deleted" => list_deleted(h)
         "back" => { let m = restore(h, arg)?; say("${m.name} is back in ${h.short(source_of(h, m.folder))} and pinned. iCloud keeps its copy.") }
         "pin" => { let (f, n) = pin_target(h, arg)?; set_pin(h, f, n, true)?; say("Pinned. Room will leave it alone.") }
         "unpin" => { let (f, n) = pin_target(h, arg)?; set_pin(h, f, n, false)?; say("Unpinned.") }

@@ -166,7 +166,7 @@ fn history(h: Home, days: i64) -> (Vec<Point>, Vec<Mark>) needs { std.sys.Fs, st
             let t = s.at.to_i64() * 1_000_000
             if t < start || t > at { continue() }
             if s.free is .Some(f) { points.push(Point { at: t, free: f }) }
-            if s.kind is .Some(k) { if s.items > 0 { marks.push(Mark { at: t, what: "${rule_title(k)} cleared", bytes: s.private }) } }
+            if s.kind is .Some(k) { if s.items > 0 { marks.push(Mark { at: t, what: "${rule_title(k)} deleted", bytes: s.private }) } }
         }
     }
     for e in journal(h) {
@@ -176,4 +176,22 @@ fn history(h: Home, days: i64) -> (Vec<Point>, Vec<Mark>) needs { std.sys.Fs, st
     }
     points.sort_by({ (a: Point, b: Point) -> std.Ordering => a.at.cmp(b.at) })
     (points, marks)
+}
+
+/// One cleanup: how many things a rule deleted, and the space they held.
+@derive(Eq) struct Deletion { at: i64, id: str, items: u64, bytes: u64 }
+fn count(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+fn deletions(h: Home, days: i64) -> Vec<Deletion> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Deletion> = []
+    let start = now() - days * DAY
+    for d in 0..(days + 1).to_u64() {
+        let .Some(text) = read_text(day_file(h, start + d.to_i64() * DAY)) else { continue() }
+        for line in text.lines() {
+            if !line.contains("\"kind\"") { continue() }
+            let s = try { std.json.decode<Sample>(line)? } catch { std.json.Bad { .. } => continue() }
+            if s.kind is .Some(k) { if s.items > 0 { out.push(Deletion { at: s.at.to_i64() * 1_000_000, id: k.clone(), items: s.items, bytes: s.private }) } }
+        }
+    }
+    out.sort_by({ (a: Deletion, b: Deletion) -> std.Ordering => b.at.cmp(a.at) })
+    out
 }

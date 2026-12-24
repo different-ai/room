@@ -73,7 +73,7 @@ static float shade_box(float3 ro, float3 rd, Box b, float sharp) {
     s = clamp(sharp * sqrt(s), 0.0f, 1.0f);
     return s * s * (3.0f - 2.0f * s);
 }
-constant int MOST = 28;
+constant int MOST = 34;
 static bool in_door(float3 p) { return p.x > 11.45f && p.x < 14.35f && p.y > 0.0f && p.y < 3.15f; }
 // What one ray meets: a box, the page below, or the sky through the doorway.
 static Hit find(float3 ro, float3 rd, thread const Box *box, int total) {

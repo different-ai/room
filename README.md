@@ -4,13 +4,14 @@
 files to iCloud Drive, clears things that can be made again, and stops as soon as
 the goal is met. Anything it moved comes back with one click.
 
-![Room showing an example Mac while a recording travels to iCloud](docs/room.png)
+![Room showing an example Mac while old build caches are deleted](docs/room.png)
 
-**[Watch the 25-second example](docs/room.mp4)**
+**[Watch the 29-second example](docs/room.mp4)**
 
 Each block is a folder. A bigger footprint means more space used. The line around
 the wall is the folder's budget, and only the part above it turns orange. The tiled
-floor is your goal: every lit tile is 1% of it. The doorway is iCloud.
+floor is your goal: every lit tile is 1% of it. Files that leave for iCloud go through the
+doorway. Things Room deletes break apart where they stand.
 
 ## Install
 
@@ -48,7 +49,7 @@ waits for iCloud to confirm the upload. It hashes both copies again and checks t
 nothing changed or opened the file. Only then does it remove the original and free
 the space. If any step fails, the original stays where it was.
 
-**Bringing files back.** Use **Bring back** in the window, or `room back <id>`. Room
+**Bringing files back.** Use **Bring back** under **Activity**, or `room back <id>`. Room
 downloads the file, compares it with the hash it recorded, and puts it where it came
 from without overwriting anything. It also pins it, so it stays.
 
@@ -57,7 +58,8 @@ compares every file before it uploads, and again before it removes the original.
 
 **Things it deletes.** Only a fixed list of generated files, such as build caches,
 test browser caches, rotated logs and models that still match their published
-checksum. You can't point a rule at another folder.
+checksum. You can't point a rule at another folder. This can't be undone, so turning such
+a rule on in the window takes a second click. **Activity** and `room deleted` list what went.
 
 Room leaves alone anything that is open, recent, pinned, tagged, hard-linked, or
 shared with a copy or snapshot. It never looks inside Dropbox, OneDrive, Google
@@ -121,7 +123,7 @@ A few early moves were logged without a checksum. Those files are still in
 
 ```sh
 blood test                                    # after build.sh: rules, safety checks and the window
-.room-build/room test                         # throwaway files to the real iCloud and back
+.room-build/room test                         # throwaway files: delete one, send two to iCloud and back
 sh docs/shot.sh demo 9.8 1320 850 out.png     # render without opening a window
 ```
 

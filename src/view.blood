@@ -48,10 +48,10 @@ fn draw(a: App, mut v: ui.View<Msg>) {
     v.key(.Down, ui.Mods {}, .Step(1))
     v.key(.Up, ui.Mods {}, .Step(-1))
     v.key(.Char { ch: '1' }, ui.Mods {}, .Do(.Show(.Space)))
-    v.key(.Char { ch: '2' }, ui.Mods {}, .Do(.Show(.Moves)))
+    v.key(.Char { ch: '2' }, ui.Mods {}, .Do(.Show(.Activity)))
     v.key(.Char { ch: '3' }, ui.Mods {}, .Do(.Show(.Rules)))
     v.stack("room", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PAGE, 1.0)) }) }) { mut v =>
-        match a.tab { .Space => space(a, mut v), .Moves => moves_page(a, mut v), .Rules => rules_page(a, mut v) }
+        match a.tab { .Space => space(a, mut v), .Activity => activity_page(a, mut v), .Rules => rules_page(a, mut v) }
         header(a, mut v)
     }
     v.on_input() { move e => match e.kind {
@@ -69,11 +69,12 @@ fn header(a: App, mut v: ui.View<Msg>) {
     box(mut v, x, 21.0, 19.0, 22.0, INK, 1.0, 5.0)
     box(mut v, x + 6.0, 27.0, 7.0, 16.0, 0xbfe0ff, 1.0, 1.5)
     text(mut v, "Room", x + 28.0, 19.5, 17.0, INK, ui.FACE_SEMIBOLD)
-    if a.demo { text(mut v, "Example", if a.only { x + 86.0 } else { x + 298.0 }, 23.5, 13.0, FAINT, ui.FACE_MEDIUM) }
+    if a.demo { text(mut v, "Example", if a.only { x + 86.0 } else { x + 310.0 }, 23.5, 13.0, FAINT, ui.FACE_MEDIUM) }
     for z in a.zones() {
         let over = z.at.contains(a.mx, a.my)
         match z.act {
             .Show(t) => { if t == a.tab { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.95, 8.0) } else if over { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.45, 8.0) }; centred(mut v, z, if t == a.tab { INK } else { SOFT }) }
+            .Filter(i) => { if i == a.filter { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.95, 8.0) } else if over { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.45, 8.0) }; centred(mut v, z, if i == a.filter { INK } else { SOFT }) }
             .Restart | .Play => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, if over { 0x2b3038 } else { INK }, 1.0, 9.0); centred(mut v, z, 0xffffff) }
             .Leave | .Pause | .Bring(_) => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, if over { 1.0 } else { 0.78 }, 9.0); centred(mut v, z, INK) }
             _ => {}
@@ -86,7 +87,7 @@ fn centred(mut v: ui.View<Msg>, z: Zone, c: u32) { let w = wide(mut v, z.label, 
 fn App.sentence(a: App) -> str {
     let f = a.real
     if !f.trouble.is_empty() { return f.trouble.clone() }
-    if !f.now.name.is_empty() { return "${f.now.stage} ${f.now.name}" }
+    if !f.now.name.is_empty() { return if f.now.stage == "Deleting" { "Deleting ${leaf(parent(f.now.name))}/${leaf(f.now.name)}" } else { "${f.now.stage} ${f.now.name}" } }
     if f.paused > 0 { return "Paused. Nothing will move until you resume." }
     if !f.on { return if f.older { "An earlier version of Room is doing the background checks." } else { "Room is not checking in the background. Run: room start" } }
     if f.free >= f.goal { return "Room has stopped until space runs low again." }
@@ -118,6 +119,13 @@ fn space(a: App, mut v: ui.View<Msg>) {
         if clear && rx - lx > w + 14.0 && b.d * cam.unit > 34.0 { text(mut v, name, x - w * 0.5, y - 9.0, 13.0, if a.used(b.folder) > f.folders[b.folder].limit.to_f32() { 0xffffff } else { 0x2c343d }, ui.FACE_SEMIBOLD) }
     }
     tag(a, mut v, cam, blocks, tagged)
+    if a.breaking() > 0.12 && a.breaking() < 1.0 {
+        let p = a.crumble_at(blocks)
+        let (x, y) = cam.project(p.x, p.y + 2.1, p.z)
+        let w = wide(mut v, "Deleted for good", 13.0, ui.FACE_SEMIBOLD)
+        box(mut v, x - w * 0.5 - 12.0, y - 27.0, w + 24.0, 28.0, INK, 1.0, 9.0)
+        text(mut v, "Deleted for good", x - w * 0.5, y - 21.0, 13.0, 0xffffff, ui.FACE_SEMIBOLD)
+    }
     let (dx, dy) = cam.project(12.9, 3.62, 0.0)
     let dw = wide(mut v, "iCloud", 13.0, ui.FACE_SEMIBOLD)
     text(mut v, "iCloud", dx - dw * 0.5, dy - 9.0, 13.0, SOFT, ui.FACE_SEMIBOLD)
@@ -188,19 +196,19 @@ fn meter(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, used: f32, limit: f32) {
 }
 fn story(a: App, mut v: ui.View<Msg>, x: f32, y: f32, w: f32) {
     let c = a.chapter()
-    let titles: [str; 5] = ["Find something safe to move", "Copy it to iCloud", "Check the copy", "Let the light in", "Bring it back any time"]
-    let words: [str; 5] = [
-        "A 6 GB recording is over 30 days old, closed and not pinned. The build caches are over budget too, but in use, so they stay."
-        "The original stays on this Mac while it uploads. Free space has not changed yet."
+    let titles: [str; 6] = ["Look for what can go", "Delete what can be remade", "Copy old files to iCloud", "Check the copy", "Let the light in", "Bring it back any time"]
+    let words: [str; 6] = [
+        "Room only acts when space is short. First come things your Mac can make again, then old files of yours."
+        "2 GB of unused build caches go for good. The next build makes new ones. Your own files are never deleted this way."
+        "A 6 GB recording is over 30 days old and closed. The original stays on this Mac while it uploads."
         "Room compares both files and waits for iCloud to confirm. Only then does the original go."
-        "6 GB comes back and the goal is met, so Room stops, even with folders still over budget."
+        "The goal is met, so Room stops, even with folders still over budget."
         "The same file returns, checked again, to the place it came from. Room pins it so it stays."
     ]
-    for i in 0..5 {
-        let left = x + i.to_f32() * (w + 5.0) / 5.0
-        let each = (w + 5.0) / 5.0 - 5.0
-        let starts: [f32; 6] = [0.0, 3.2, 8.6, 11.6, 15.2, 21.0]
-        let part = std.num.clamp((a.time - starts[i]) / (starts[i + 1] - starts[i]), 0.0, 1.0)
+    for i in 0..6 {
+        let each = (w + 5.0) / 6.0 - 5.0
+        let left = x + i.to_f32() * (each + 5.0)
+        let part = std.num.clamp((a.time - CHAPTERS[i]) / (CHAPTERS[i + 1] - CHAPTERS[i]), 0.0, 1.0)
         box(mut v, left, y, each, 3.0, LINE, 1.0, 1.5)
         box(mut v, left, y, each * part, 3.0, INK, 1.0, 1.5)
     }
@@ -266,43 +274,54 @@ fn chart(a: App, mut v: ui.View<Msg>) {
 }
 
 fn title(a: App, mut v: ui.View<Msg>, big: str, small: str) {
-    box(mut v, 0.0, 0.0, a.w, 146.0, PAGE, 1.0, 0.0)
+    box(mut v, 0.0, 0.0, a.w, 134.0, PAGE, 1.0, 0.0)
     text(mut v, big, 30.0, 74.0, 30.0, INK, ui.FACE_SEMIBOLD)
     text(mut v, fit(mut v, small, a.w - 60.0, 14.0, ui.FACE_REGULAR), 31.0, 114.0, 14.0, SOFT, ui.FACE_REGULAR)
 }
-fn moves_page(a: App, mut v: ui.View<Msg>) {
-    let away: u64 = 0
-    let bytes: u64 = 0
-    for m in a.real.moves { if m.away() { away += 1; bytes += m.bytes } }
+fn activity_page(a: App, mut v: ui.View<Msg>) {
+    let (away, sent, items, cleared): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for d in a.real.deeds { if d.away { away += 1; sent += d.bytes }; if d.deleted { items += 1; cleared += d.bytes } }
+    let list = a.shown()
     let from = (std.num.max(0.0, a.scroll - 20.0) / 46.0).to_u64()
-    for i in from..std.num.min(a.real.moves.len(), from + (a.h / 46.0).to_u64() + 1) {
-        let m = a.real.moves[i]
-        let y = 168.0 + 46.0 * i.to_f32() - a.scroll
+    for k in from..std.num.min(list.len(), from + (a.h / 46.0).to_u64() + 1) {
+        let d = a.real.deeds[list[k]]
+        let y = LIST + 46.0 * k.to_f32() - a.scroll
         box(mut v, 30.0, y + 45.0, a.w - 60.0, 1.0, LINE, 1.0, 0.0)
-        text(mut v, fit(mut v, m.name, a.w - 520.0, 14.0, ui.FACE_MEDIUM), 31.0, y + 5.0, 14.0, INK, ui.FACE_MEDIUM)
-        text(mut v, "${m.folder}, ${std.time.format_date(std.time.civil_from_days(m.at / DAY))}", 31.0, y + 24.0, 12.0, FAINT, ui.FACE_REGULAR)
-        right(mut v, size(m.bytes), a.w - 330.0, y + 13.0, 14.0, SOFT, ui.FACE_REGULAR)
-        let state = if a.waiting == m.id { if a.real.now.stage.is_empty() { "Starting…" } else { "${a.real.now.stage}…" } } else if m.away() { "In iCloud" } else if m.state == "restored" { "Back on this Mac" } else { "Not moved" }
-        text(mut v, state, a.w - 290.0, y + 13.0, 14.0, if a.waiting == m.id { SKY } else { SOFT }, ui.FACE_REGULAR)
+        // A small sky for iCloud, a dark square for deleted.
+        box(mut v, 31.0, y + 13.0, 18.0, 18.0, if d.deleted { 0x4b535d } else if d.away { 0x8cc4ff } else { LINE }, 1.0, 5.0)
+        text(mut v, fit(mut v, d.what, a.w - 560.0, 14.0, ui.FACE_MEDIUM), 62.0, y + 5.0, 14.0, INK, ui.FACE_MEDIUM)
+        text(mut v, "${std.time.format_date(std.time.civil_from_days(d.at / DAY))}, ${d.place}", 62.0, y + 24.0, 12.0, SOFT, ui.FACE_REGULAR)
+        right(mut v, if d.bytes == 0 { "empty" } else { size(d.bytes) }, a.w - 330.0, y + 13.0, 14.0, SOFT, ui.FACE_REGULAR)
+        let mine = !d.id.is_empty() && a.waiting == d.id
+        let state = if mine { if a.real.now.stage.is_empty() { "Starting…" } else { "${a.real.now.stage}…" } } else { d.state.clone() }
+        text(mut v, state, a.w - 290.0, y + 13.0, 14.0, if mine { SKY } else if d.deleted { INK } else { SOFT }, ui.FACE_REGULAR)
     }
-    title(a, mut v, if away == 0 { "Nothing in iCloud yet" } else { "$away files in iCloud" }, if !a.real.trouble.is_empty() { a.real.trouble.clone() } else if away == 0 { "Files Room moves will show up here." } else { "${size(bytes)} that no longer takes up space here. Bring any of them back and Room will leave it alone." })
+    box(mut v, 0.0, 0.0, a.w, LIST - 6.0, PAGE, 1.0, 0.0)
+    if list.is_empty() { text(mut v, if a.filter == 2 { "Nothing deleted in the last 30 days." } else { "Nothing here yet." }, 31.0, LIST + 14.0, 14.0, SOFT, ui.FACE_REGULAR) }
+    title(a, mut v, "${size(sent)} in iCloud, ${size(cleared)} deleted", if !a.real.trouble.is_empty() { a.real.trouble.clone() } else { "$away files can come back. Deleted items cannot, but your Mac can make or download them again. Deletions go back 30 days." })
 }
 fn rules_page(a: App, mut v: ui.View<Msg>) {
     let on: u64 = 0
-    for i in 0..a.real.rules.len() {
+    let was = Option<bool>.None
+    for (i, y) in a.rule_rows() {
         let r = a.real.rules[i]
-        let y = 168.0 + 54.0 * i.to_f32() - a.scroll
         let live = r.mode == "automatic"
         if live { on += 1 }
-        if y < 90.0 || y > a.h { continue() }
+        let sends = archives(r.id)
+        if was != Option.Some(sends) {
+            was = .Some(sends)
+            text(mut v, if sends { "Sends to iCloud" } else { "Deletes for good" }, 31.0, y - 30.0, 17.0, INK, ui.FACE_SEMIBOLD)
+            text(mut v, if sends { "Your files. You can bring them back." } else { "Generated files your Mac can make or download again. This cannot be undone." }, 176.0, y - 27.0, 13.0, SOFT, ui.FACE_REGULAR)
+        }
+        if y < 70.0 || y > a.h { continue() }
         box(mut v, 30.0, y + 53.0, a.w - 60.0, 1.0, LINE, 1.0, 0.0)
         text(mut v, rule_title(r.id), 31.0, y + 7.0, 14.0, INK, ui.FACE_MEDIUM)
         let detail = if job(r.id) is .Some(j) { j.detail.clone() } else { "" }
         text(mut v, fit(mut v, "$detail Older than ${if r.hours % 24 == 0 { "${r.hours / 24} days" } else { "${r.hours} hours" }}.", a.w - 400.0, 13.0, ui.FACE_REGULAR), 31.0, y + 27.0, 13.0, SOFT, ui.FACE_REGULAR)
-        right(mut v, if archives(r.id) { "to iCloud" } else { "deletes" }, a.w - 100.0, y + 17.0, 13.0, FAINT, ui.FACE_REGULAR)
+        if a.sure == Option.Some(i) { right(mut v, "Click again to let it delete", a.w - 88.0, y + 17.0, 13.0, INK, ui.FACE_SEMIBOLD) }
         let x = a.w - 74.0
         box(mut v, x, y + 13.0, 46.0, 27.0, if live { INK } else { 0xc3c8cf }, 1.0, 13.5)
         box(mut v, if live { x + 21.5 } else { x + 2.5 }, y + 15.5, 22.0, 22.0, 0xffffff, 1.0, 11.0)
     }
-    title(a, mut v, "$on rules may act on their own", "They only run while free space is below your goal, and stop as soon as it is met. Switched off, a rule only shows up in room plan.")
+    title(a, mut v, "$on rules may act on their own", "They only run while free space is below your goal, and stop as soon as it is met.")
 }

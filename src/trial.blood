@@ -47,6 +47,28 @@ fn both_ways(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
     // A goal no disk can meet keeps both rules awake.
     save_config(h, Config { keepFree: "9000 TB", folders: [], rules: [Rule { id: "downloads", mode: "automatic", hours: 720 }, Rule { id: "ableton", mode: "automatic", hours: 720 }] })?
 
+    // Deleting, with the real rule: one old numbered log may go, everything near it must stay.
+    let logs = "${h.user}/Library/Logs/OpenWork"
+    folder(logs)?
+    folder("${h.user}/repo")?
+    let _ = tool("/usr/bin/git", ["init", "-q", "${h.user}/repo"], 10)?
+    for n in ["main.log.1", "main.log", "main.log.2", "notes.txt"] { write_old("$logs/$n", 2)? }
+    set_pin(h, "Downloads", "main.log.2", true)?
+    age(logs)?
+    let rotate = Config { keepFree: "9000 TB", repo: .Some("~/repo"), folders: [Watch { name: "Logs", group: .Some("logs"), limit: "1 MB" }], rules: [Rule { id: "rotated", mode: "review", hours: 720 }] }
+    save_config(h, rotate)?
+    run(h)?
+    expect(there("$logs/main.log.1")?, "a rule in review deletes nothing")?
+    rotate.rules[0].mode = "automatic"
+    save_config(h, rotate)?
+    run(h)?
+    expect(!there("$logs/main.log.1")?, "the old log is deleted (${if reports(h).is_empty() { "no report" } else { reports(h)[0].note.clone() }})")?
+    for n in ["main.log", "main.log.2", "notes.txt"] { expect(there("$logs/$n")?, "$n stays")? }
+    let gone = deletions(h, 1)
+    expect(gone.len() == 1 && gone[0].id == "rotated" && gone[0].items == 1, "the deletion is recorded")?
+    std.sys.Stdio.eprintln("  × deleted    one old log. The current, pinned and unknown files stayed")
+    save_config(h, Config { keepFree: "9000 TB", folders: [], rules: [Rule { id: "downloads", mode: "automatic", hours: 720 }, Rule { id: "ableton", mode: "automatic", hours: 720 }] })?
+
     let t0 = now()
     run(h)?
     let said = latest(h)

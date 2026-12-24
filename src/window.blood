@@ -1,8 +1,21 @@
 /// Opening the window, feeding it facts and carrying out what it asks for.
 namespace room
 
+fn deeds(h: Home) -> Vec<Deed> needs { Mac } {
+    let out: Vec<Deed> = []
+    for m in moves(h) {
+        if !m.away() && m.state != "restored" { continue() }
+        out.push(Deed { at: m.at, what: m.name.clone(), place: "from ${m.folder}", bytes: m.bytes, state: if m.away() { "In iCloud" } else { "Back on this Mac" }, id: m.id.clone(), away: m.away(), deleted: false })
+    }
+    for d in deletions(h, 30) {
+        let shrunk = d.id == "colima"
+        out.push(Deed { at: d.at, what: rule_title(d.id), place: if shrunk { "unused space inside it" } else { count(d.items) }, bytes: d.bytes, state: if shrunk { "Shrunk" } else { "Deleted for good" }, id: "", away: false, deleted: !shrunk })
+    }
+    out.sort_by({ (a: Deed, b: Deed) -> std.Ordering => b.at.cmp(a.at) })
+    out
+}
 fn gather(h: Home) -> Facts needs { Mac } {
-    let f = Facts { free: free_space(h.user), now: latest(h), moves: moves(h), reports: reports(h), paused: paused_until(h), on: installed(h), at: now() }
+    let f = Facts { free: free_space(h.user), now: latest(h), deeds: deeds(h), reports: reports(h), paused: paused_until(h), on: installed(h), at: now() }
     let (points, marks) = history(h, 7)
     f.points = move points
     f.marks = move marks
@@ -144,15 +157,16 @@ fn show(mut a: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, news: std.sync.
     }
 }
 
-/// `room picture <space|moves|rules|demo> <seconds> <width> <height>` writes raw frames for docs and
+/// `room picture <space|activity|deleted|rules|demo> <seconds> <width> <height>` writes raw frames for docs and
 /// tests. `demo all` writes the whole example at 60 frames a second.
 fn picture(h: Home, what: str, when: str, w: f32, tall: f32) -> u8 needs { Mac, ui.WindowHost, Materials, std.sys.Stdio } {
     let demo = what == "demo"
-    let a = App { real: if demo { Facts {} } else { gather(h) }, sample: example(), demo, only: demo, w, h: tall, headless: true, tab: match what { "moves" => .Moves, "rules" => .Rules, _ => .Space } }
+    let a = App { real: if demo { Facts {} } else { gather(h) }, sample: example(), demo, only: demo, w, h: tall, headless: true, tab: match what { "activity" | "deleted" => .Activity, "rules" => .Rules, _ => .Space } }
     let sh = ui.Window.open(w, tall, "Room", ui.tokens.Theme.Light, ui.SurfaceMode.Headless)
     if !sh.is_open() { return 2 }
     defer sh.close()
     if !dress(sh) { return 3 }
+    if what == "deleted" { a.filter = 2 }
     let scene = ui.Scene.open<Msg>(8192, w, tall)
     let film = when == "all"
     let px: buf<u8> = std.buf.new<u8>()

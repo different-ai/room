@@ -190,7 +190,7 @@ fn remove(h: Home, c: Config, id: str, t: Target, hours: u64, goal: u64, before:
 }
 
 /// Runs one rule. With `apply` false it only counts what would qualify.
-fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool) -> Report needs { Mac } {
+fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Report needs { Mac } {
     let out = Report { id: r.id.clone(), at: now_ms(), applied: apply }
     let over = overage(h, c, r.id)
     if over == Option.Some(0) { out.note = "Within budget"; return out }
@@ -206,6 +206,11 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool) -> Report needs { 
                 if tree.private == 0 { fail Stop { why: "nothing to free" } }
                 if apply {
                     if snapshots()? != shots { fail Stop { why: "disk snapshots changed" } }
+                    n.id = "delete-${r.id}-${out.items}"
+                    n.name = h.short(t.path)
+                    n.folder = budget_name(c, r.id)
+                    n.bytes = tree.private
+                    stage(h, mut n, "Deleting")?
                     remove(h, c, r.id, t, r.hours, goal, tree)?
                 }
                 .Some(tree.private)
@@ -215,15 +220,22 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool) -> Report needs { 
         ""
     } catch { Stop { why } => why }
     if !problem.is_empty() { out.note = problem }
+    clear_file(mut n)
     if apply && out.items > 0 { note_space(h, r.id, out.items, out.bytes) }
     out
 }
 fn reports(h: Home) -> Vec<Report> needs { std.sys.Fs } { load<Vec<Report>>(h.file("reports.json")) ?? [] }
-fn clean_all(h: Home, c: Config, goal: u64, apply: bool) -> Vec<Report> needs { Mac } {
+/// The watched folder a rule works in, so the window can show where something was deleted.
+fn budget_name(c: Config, id: str) -> str {
+    let group = if job(id) is .Some(j) { j.group.clone() } else { "" }
+    for w in c.folders { if !group.is_empty() && w.group == Option.Some(group.clone()) { return w.name.clone() } }
+    rule_title(id)
+}
+fn clean_all(h: Home, c: Config, goal: u64, apply: bool, mut n: Now) -> Vec<Report> needs { Mac } {
     let out: Vec<Report> = []
     for r in c.rules {
         if archives(r.id) || (apply && (r.mode != "automatic" || !wanted(h, goal))) { continue() }
-        out.push(clean(h, c, r, goal, apply))
+        out.push(clean(h, c, r, goal, apply, mut n))
     }
     if apply { try { save(h.file("reports.json"), std.json.encode(out))? } catch { Stop { why } => { let _ = why } } }
     out
