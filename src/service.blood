@@ -24,7 +24,8 @@ fn start(h: Home) needs { Mac } fails { Stop } {
 <key>ProgramArguments</key><array><string>${xml(me)}</string><string>tick</string></array>
 <key>RunAtLoad</key><true/>
 <key>StartInterval</key><integer>300</integer>
-<key>ProcessType</key><string>Background</string>
+<key>ProcessType</key><string>Standard</string>
+<key>Nice</key><integer>10</integer>
 <key>StandardErrorPath</key><string>${xml(h.file("error.log"))}</string>
 </dict></plist>
 """)?

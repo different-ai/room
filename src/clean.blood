@@ -5,7 +5,7 @@
 /// the listed files removed one at a time. If anything differs it goes back where it was.
 namespace room
 
-@derive(std.Json) struct Report { id: str, items: u64 = 0, bytes: u64 = 0, kept: u64 = 0, why: Vec<str> = [], note: str = "", at: u64 = 0, applied: bool = false }
+@derive(std.Json) struct Report { id: str, items: u64 = 0, bytes: u64 = 0, kept: u64 = 0, why: Vec<str> = [], note: str = "", at: u64 = 0, applied: bool = false, hours: u64 = 0 }
 struct Target { site: str, path: str }
 /// What one rule knows while it works.
 struct Scene { roots: Vec<Checkout>, open: std.Set<str>, running: str, marked: Vec<str>, cutoff: i64 }
@@ -174,7 +174,11 @@ fn verify(h: Home, id: str, t: Target, s: Scene) needs { Mac } fails { Stop } {
     if has(["temp", "bundles", "scratchcache", "frames"], id) { let i = info(t.site)?; if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } } }
     match id {
         "temp" => for n in [".git", ".hg", ".svn", "src", "package.json", "Cargo.toml"] { if there("${t.path}/$n")? { fail Stop { why: "working copy" } } }
-        "browser" => { let _ = walk(h, t.site, s.cutoff, .Look, s.marked)? }
+        "browser" => {
+            // The files a browser always touches settle most cases without reading the whole profile.
+            for n in ["Local State", "Default", "Default/Preferences"] { if look("${t.site}/$n")? is .Some(i) { if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } } } }
+            let _ = walk(h, t.site, s.cutoff, .Look, s.marked)?
+        }
         "bundles" => if !is_file(h, "${parent(t.path)}/chat.capnp") || !local_folder(h, "${parent(t.path)}/disk") { fail Stop { why: "unrecognized bundle" } }
         "scratchcache" => { let p = parent(parent(t.path)); if there("$p/SingletonLock")? || there("$p/SingletonSocket")? { fail Stop { why: "in use" } } }
         "frames" => {
@@ -239,14 +243,20 @@ fn remove(h: Home, c: Config, id: str, t: Target, hours: u64, goal: u64, before:
 
 /// Runs one rule. With `apply` false it only counts what would qualify.
 fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Report needs { Mac } {
-    let out = Report { id: r.id.clone(), at: now_ms(), applied: apply }
+    let out = Report { id: r.id.clone(), at: now_ms(), applied: apply, hours: r.hours }
     let over = overage(h, c, r.id)
     if over == Option.Some(0) { out.note = "Within budget"; return out }
     let problem = try {
         block_downloads()?
         let shots = snapshots()?
         let s = look_around(h, c, r.hours)?
+        // One answer covers every cache in the same browser profile.
+        let site = ""
+        let verdict = ""
         for t in targets(h, r.id, s)? {
+            if r.id == "browser" && t.site == site && !verdict.is_empty() { out.why.push(verdict.clone()); out.kept += 1; continue() }
+            site = t.site.clone()
+            verdict = ""
             if out.items >= r.batch || (over is .Some(n) && out.bytes >= n) || (apply && !wanted(h, goal)) { break }
             let freed: Option<u64> = try {
                 let tree = if r.id == "checkouts" {
@@ -267,7 +277,7 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Rep
                     if r.id == "checkouts" { remove_checkout(h, c, t.path, r.hours, goal)? } else { remove(h, c, r.id, t, r.hours, goal, tree)? }
                 }
                 .Some(tree.private)
-            } catch { Stop { why } => { out.why.push(why); Option.None } }
+            } catch { Stop { why } => { if why != "nothing to free" { verdict = why.clone() }; out.why.push(why); Option.None } }
             if freed is .Some(n) { out.items += 1; out.bytes += n } else { out.kept += 1 }
         }
         ""
@@ -293,8 +303,14 @@ fn budget_name(c: Config, id: str) -> str {
 }
 fn clean_all(h: Home, c: Config, goal: u64, apply: bool, mut n: Now) -> Vec<Report> needs { Mac } {
     let out: Vec<Report> = []
+    let before = reports(h)
     for r in c.rules {
         if archives(r.id) || (apply && (r.mode != "automatic" || !wanted(h, goal))) { continue() }
+        // A rule that found nothing looks again after an hour. Nothing gets old enough any faster.
+        let rested = false
+        if apply { for old in before { if old.id == r.id && old.items == 0 && old.at + 3_600_000 > now_ms() && old.hours == r.hours { out.push(Report { id: old.id.clone(), kept: old.kept, note: old.note.clone(), why: [w.clone() for w in old.why], at: old.at, applied: true, hours: old.hours }); rested = true } } }
+        if rested { continue() }
+        if apply { try { tell(h, mut n, "working", "Checking ${rule_title(r.id)}")? } catch { Stop { why } => { let _ = why } } }
         out.push(clean(h, c, r, goal, apply, mut n))
     }
     if apply { try { save(h.file("reports.json"), std.json.encode(out))? } catch { Stop { why } => { let _ = why } } }
