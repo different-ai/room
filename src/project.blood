@@ -201,7 +201,6 @@ fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { S
     let dir = staging(h, i.folder)?
     let marked = pins(h)?
     app_closed(i.folder)?
-    if free_space(h.user) < i.bytes * 2 + 10_000_000_000 { fail Stop { why: "not enough space to test the package" } }
     stage(h, mut n, "Checking")?
     let t = walk(h, top, 0x7fff_ffff_ffff_ffff, .Project, marked)?
     if state_hash(t.parts) != i.identity { fail Stop { why: "changed since it was checked" } }
@@ -217,6 +216,7 @@ fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { S
         retire(h, i, goal, top, expected, m, work)?
         return
     }
+    if free_space(h.user) < i.bytes * 2 + 10_000_000_000 { fail Stop { why: "not enough space to test the package" } }
     let zip = "$work/${i.name}"
     let _ = tool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", "--zlibCompressionLevel", "0", top.clone(), zip.clone()], 3600)?
     unpack(h, zip, "$work/test", name, expected)?
