@@ -22,10 +22,12 @@ fn tell(h: Home, mut n: Now, state: str, note: str) needs { std.sys.Fs, std.sys.
 fn stage(h: Home, mut n: Now, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Darwin } fails { Stop } { n.stage = name.clone(); tell(h, mut n, "working", "")? }
 fn clear_file(mut n: Now) { n.id = ""; n.name = ""; n.folder = ""; n.bytes = 0; n.stage = "" }
 /// The last word Room left. A run that vanished is reported, not shown as moving forever.
-fn latest(h: Home) -> Now needs { std.sys.Fs, std.sys.Process } {
+fn latest(h: Home) -> Now needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let n = load<Now>(h.file("now.json")) ?? Now {}
     if n.state == "working" {
         let alive = try { std.sys.Process.kill(n.pid.to_u64(), 0)?; true } catch { std.os.Errno { code } => code == 1 }
+        // macOS holds a program still while it asks whether it may open Downloads, Desktop and so on.
+        if alive && n.name.is_empty() && n.at + 120_000 < now_ms() { n.note = "macOS may be asking whether Room can open a folder. Look for a dialog and choose Allow" }
         if !alive { n.state = "interrupted"; n.note = "The last run was interrupted. Room will check again."; clear_file(mut n) }
     }
     n

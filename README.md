@@ -74,6 +74,10 @@ shared with a copy. It never looks inside Dropbox, OneDrive, Google
 Drive, Photos or Screen Studio libraries, and it always leaves 10 GB of iCloud
 storage unused.
 
+**Permissions.** The first time it works in the background, macOS asks whether Room may
+open Downloads, Desktop and other folders. Room waits until you choose **Allow**. macOS
+asks again after you rebuild it.
+
 **Time Machine.** macOS keeps hourly snapshots for about a day, and they hold on to
 whatever was deleted. Space Room clears can take that long to show up. Room counts what is
 on its way, so it doesn't keep clearing to make up for it. `room status` also shows what
