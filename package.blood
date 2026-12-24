@@ -9,7 +9,7 @@ Package {
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
             "NSFileManager", "NSURL", "NSString", "NSArray",
             "defaultManager", "stringWithUTF8String:", "fileURLWithPath:", "arrayWithObject:",
-            "resourceValuesForKeys:error:", "objectForKey:", "boolValue", "UTF8String",
+            "resourceValuesForKeys:error:", "objectForKey:", "boolValue", "UTF8String", "unsignedLongLongValue",
             "isUbiquitousItemAtURL:", "evictUbiquitousItemAtURL:error:", "startDownloadingUbiquitousItemAtURL:error:",
         ]
         macos: Link { frameworks: ["Foundation"] }

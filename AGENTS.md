@@ -9,8 +9,9 @@ Never turn on a rule, move, delete or restore anything without being asked.
    (`blood -V`). Build with `sh build.sh`. If `~/.local/bin/room` is free, link it to
    `.room-build/room`. Don't edit shell profiles.
 3. Run `room init`, or `room init "75 GB"` for another goal. If settings exist, keep them.
-4. Edit `~/Library/Application Support/Room/room.json` to fit this Mac. Add a budget for
-   folders that keep growing. Leave every rule in `review`.
+4. Run `room prompt` and follow it. It lists what uses space, what each rule can do and what to
+   ask the person. Write a draft file, check it with `room try <draft>`, and switch with
+   `room use <draft>` only after they agree. New rules start in `review`.
 5. Run `room status` and `room plan`. Report free space, the goal, folders over budget,
    what each rule would do, and the gap that would remain. A folder over budget is not
    space that can be freed. If something can't be measured, say so.

@@ -8,7 +8,7 @@ the goal is met. Anything it moved comes back with one click.
 
 **[Watch the 29-second example](docs/room.mp4)**
 
-Each block is a folder. A bigger footprint means more space used. The line around
+Each block is a folder, and pale blocks are ones your settings don't cover yet. A bigger footprint means more space used. The line around
 the wall is the folder's budget, and only the part above it turns orange. The tiled
 floor is your goal: every lit tile is 1% of it. Files that leave for iCloud go through the
 doorway. Things Room deletes break apart where they stand.
@@ -35,7 +35,15 @@ room          # the window
 room start    # check every five minutes
 ```
 
-Or paste this into your coding agent:
+### Let your agent write the settings
+
+Press **Copy setup prompt** in the window, or run `room prompt`. Room measures the places
+that usually grow, then copies a prompt with those sizes, your settings and the questions
+only you can answer. It has folder names and sizes in it, and no names of your files. Paste
+it into Claude Code, Codex, OpenCode or OpenWork. Your agent drafts new settings, previews
+them with `room try`, and switches with `room use` once you agree.
+
+Installing from scratch? Paste this instead:
 
 ```text
 Set up https://github.com/different-ai/room on my Mac. Follow AGENTS.md.
@@ -62,9 +70,14 @@ checksum. You can't point a rule at another folder. This can't be undone, so tur
 a rule on in the window takes a second click. **Activity** and `room deleted` list what went.
 
 Room leaves alone anything that is open, recent, pinned, tagged, hard-linked, or
-shared with a copy or snapshot. It never looks inside Dropbox, OneDrive, Google
+shared with a copy. It never looks inside Dropbox, OneDrive, Google
 Drive, Photos or Screen Studio libraries, and it always leaves 10 GB of iCloud
 storage unused.
+
+**Time Machine.** macOS keeps hourly snapshots for about a day, and they hold on to
+whatever was deleted. Space Room clears can take that long to show up. Room counts what is
+on its way, so it doesn't keep clearing to make up for it. `room status` also shows what
+macOS can release by itself when an app needs space.
 
 ## Settings
 
@@ -94,6 +107,7 @@ below, and `batch` limits how many items it handles in one pass.
 | `desktop` | Large screen recordings to iCloud, while Desktop is over budget | 30 days |
 | `zips` | Large ZIP files in Downloads to iCloud | 30 days |
 | `ableton`, `cap` | Whole unused projects to iCloud | 30 days |
+| `checkouts` | Extra Git worktrees with nothing unsaved. The branch and commits stay | 7 days |
 | `browser` | Caches of closed test browsers | 2 days |
 | `temp` | OpenCode scratch folders holding only logs and caches | 3 days |
 | `buildcache`, `scratchcache`, `frames`, `bundles` | Generated development files, while their budget is exceeded | 3 days |
@@ -103,9 +117,14 @@ below, and `batch` limits how many items it handles in one pass.
 The development rules also need `"repo": "~/your-repo"` and a folder with a `group`
 of `outputs`, `claude`, `opencode`, `jobs` or `logs` instead of a `path`.
 
+`checkouts` keeps a worktree if anything in it is changed, new, or ignored and not a usual
+build folder, so a `.env` file protects its checkout. If your repo generates other ignored
+files, name them: `"remade": ["packages/docs/openapi.json"]`.
+
 ## Commands
 
-`room help` lists them all. The ones you'll use most: `room status`, `room moves`,
+`room help` lists them all. The ones you'll use most: `room status`,
+`room look`, `room moves`,
 `room back last`, `room pin <path>`, `room pause 3`, `room off <rule>`, `room stop`.
 
 ## Coming from an earlier version

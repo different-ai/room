@@ -3,7 +3,7 @@ namespace room
 
 @derive(std.Json) struct Watch { name: str, path: Option<str> = .None, group: Option<str> = .None, limit: str, note: str = "" }
 @derive(std.Json, Eq) struct Rule { id: str, mode: str, hours: u64, batch: u64 = 4, prefix: str = "" }
-@derive(std.Json) struct Config { keepFree: str, repo: Option<str> = .None, folders: Vec<Watch>, rules: Vec<Rule> = [] }
+@derive(std.Json) struct Config { keepFree: str, repo: Option<str> = .None, remade: Vec<str> = [], folders: Vec<Watch>, rules: Vec<Rule> = [] }
 
 /// What each rule does, the youngest file it may ever touch in hours, and the budget that wakes it.
 struct Job { id: str, title: str, floor: u64, group: str, detail: str }
@@ -13,6 +13,7 @@ fn jobs() -> Vec<Job> { [
     Job { id: "zips", title: "ZIPs in Downloads", floor: 720, group: "", detail: "Archives ZIP files of 50 MB or more." }
     Job { id: "ableton", title: "Ableton recordings", floor: 720, group: "", detail: "Archives whole unused Temp Projects after a test restore." }
     Job { id: "cap", title: "Cap projects", floor: 720, group: "", detail: "Archives whole Cap recordings after a test restore, while Cap is closed." }
+    Job { id: "checkouts", title: "Idle Git checkouts", floor: 168, group: "", detail: "Removes extra worktrees with nothing unsaved. The branch and its commits stay." }
     Job { id: "browser", title: "Test browser caches", floor: 48, group: "", detail: "Deletes four generated caches in closed test profiles." }
     Job { id: "temp", title: "OpenCode temp", floor: 72, group: "", detail: "Deletes inactive scratch folders that hold only logs, caches and build files." }
     Job { id: "buildcache", title: "Build caches", floor: 72, group: "outputs", detail: "Deletes ignored Next.js and Turbo caches in idle checkouts." }
@@ -49,8 +50,11 @@ fn config_path(h: Home) -> str { h.file("room.json") }
 /// A broken file stops Room. It never falls back to someone else's rules.
 fn read_config(h: Home) -> Config needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
     if !there(config_path(h))? { fail Stop { why: "No settings yet. Run: room init" } }
-    let c = try { std.json.decode<Config>(read_text(config_path(h)) ?? "")? } catch {
-        std.json.Bad { at, .. } => fail Stop { why: "room.json has a mistake near character $at" }
+    parse_config(read_text(config_path(h)) ?? "")?
+}
+fn parse_config(text: str) -> Config fails { Stop } {
+    let c = try { std.json.decode<Config>(text)? } catch {
+        std.json.Bad { at, .. } => fail Stop { why: "the settings have a mistake near character $at" }
     }
     let _ = parse_size(c.keepFree)?
     let seen: Vec<str> = []
@@ -62,6 +66,7 @@ fn read_config(h: Home) -> Config needs { std.sys.Fs, std.sys.FsSys } fails { St
         if f.path is .Some(p) { if !(p.starts_with("~/") || p.starts_with("/")) || p.split("/").contains("..") { fail Stop { why: "${f.name} needs a path starting with ~/ or /" } } }
         if f.group is .Some(g) { if !has(["outputs", "claude", "opencode", "jobs", "logs"], g) || c.repo.is_none() { fail Stop { why: "${f.name} needs a known group and a repo" } } }
     }
+    for p in c.remade { if p.is_empty() || p.starts_with("/") || p.contains("*") || p.split("/").contains("..") || leaf(p).starts_with(".env") { fail Stop { why: "remade takes paths inside the repo, such as packages/docs/openapi.json" } } }
     let ids: Vec<str> = []
     for r in c.rules {
         let .Some(j) = job(r.id) else { fail Stop { why: "unknown rule ${r.id}" } }
@@ -69,12 +74,19 @@ fn read_config(h: Home) -> Config needs { std.sys.Fs, std.sys.FsSys } fails { St
         ids.push(r.id.clone())
         if r.mode != "automatic" && r.mode != "review" { fail Stop { why: "${r.id} must be automatic or review" } }
         if r.hours < j.floor || r.hours > 1_000_000 { fail Stop { why: "${r.id} cannot touch anything younger than ${j.floor} hours" } }
+        if c.repo.is_none() && has(["checkouts", "browser", "buildcache", "scratchcache", "frames", "bundles", "rotated"], r.id) { fail Stop { why: "${r.id} needs a repo" } }
         if r.batch < 1 || r.batch > 500 { fail Stop { why: "${r.id} needs a batch between 1 and 500" } }
     }
     c
 }
 fn Config.rule(c: Config, id: str) -> Option<Rule> { for r in c.rules { if r.id == id { return .Some(Rule { id: r.id.clone(), mode: r.mode.clone(), hours: r.hours, batch: r.batch, prefix: r.prefix.clone() }) } }; .None }
 fn Config.automatic(c: Config, id: str) -> Option<Rule> { if c.rule(id) is .Some(r) { if r.mode == "automatic" { return .Some(Rule { id: r.id.clone(), mode: r.mode.clone(), hours: r.hours, batch: r.batch, prefix: r.prefix.clone() }) } }; .None }
+/// Swaps in new settings and keeps the old ones next to them.
+fn use_config(h: Home, path: str) needs { Mac } fails { Stop } {
+    let c = parse_config(read_text(path) ?? { fail Stop { why: "cannot read $path" } })?
+    if there(config_path(h))? { save(h.file("room.before-${now_ms()}.json"), read_text(config_path(h)) ?? "")? }
+    save_config(h, c)?
+}
 fn save_config(h: Home, c: Config) needs { std.sys.Fs } fails { Stop } {
     let text = try { std.json.format_pretty(std.json.encode(c))? } catch { std.json.Bad { .. } => fail Stop { why: "cannot write settings" } }
     save(config_path(h), "$text\n")?

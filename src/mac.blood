@@ -11,7 +11,7 @@ bundle Mac = { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sy
 @derive(Copy) @repr(transparent) struct Class { priv raw: u64 }
 @derive(Copy) @repr(transparent) struct Pool { priv raw: u64 }
 
-/// `struct attrlist`, asking for ATTR_CMN_RETURNED_ATTRS and ATTR_CMNEXT_PRIVATESIZE.
+/// `struct attrlist`, asking for ATTR_CMN_RETURNED_ATTRS, then a file's private size and extended flags.
 @derive(Copy) @repr(C) struct Attributes { count: u16, reserved: u16 = 0, common: u32, volume: u32 = 0, folder: u32 = 0, file: u32 = 0, fork: u32 }
 /// `struct statfs`: the block size leads, blocks available is the fourth word.
 @derive(Copy) @repr(C) struct Volume { words: [u64; 280] }
@@ -44,6 +44,7 @@ shareable extern service Cocoa {
     @objc("resourceValuesForKeys:error:") fn values(u: Obj, keys: Obj, err: Option<std.ffi.Ptr<u8>>) -> Option<Obj>
     @objc("objectForKey:") fn get(d: Obj, k: Obj) -> Option<Obj>
     @objc("boolValue") fn truth(o: Obj) -> bool
+    @objc("unsignedLongLongValue") fn number(o: Obj) -> u64
     @objc("UTF8String") fn utf8(o: Obj) -> std.ffi.CStr
     @objc("evictUbiquitousItemAtURL:error:") fn evict(m: Obj, u: Obj, err: Option<std.ffi.Ptr<u8>>) -> bool
     @objc("startDownloadingUbiquitousItemAtURL:error:") fn download(m: Obj, u: Obj, err: Option<std.ffi.Ptr<u8>>) -> bool
@@ -110,19 +111,27 @@ fn solid(path: str) needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
     if i.kind != .Folder || real != path || i.uid != Darwin.uid() { fail Stop { why: "unsafe folder" } }
 }
 
-/// Bytes only this file holds. APFS clones and snapshots share blocks, and deleting one copy of a
-/// shared block frees nothing, so anything macOS cannot confirm counts as zero.
+/// Bytes that no other file shares. Deleting one of two APFS clones frees nothing, so a cloned file
+/// counts only for the part macOS confirms is its own, and anything unclear counts as zero.
+///
+/// A Time Machine snapshot is different. It also keeps a deleted file's blocks, but only until it
+/// expires, usually within a day. macOS reports private size 0 for every file in a snapshot, so
+/// that number alone would protect the whole disk. See `on_the_way` for the space that is delayed.
 fn private_bytes(path: str, i: Info) -> u64 needs { Darwin } {
     if i.size == 0 || i.blocks == 0 { return 0 }
-    let wanted = Attributes { count: 5, common: 0x80000000, fork: 8 }
+    let wanted = Attributes { count: 5, common: 0x80000000, fork: 0x208 }
     let out: [u8; 128] = [0u8; 128]
     if c(path, { p => Darwin.getattrlist(p, wanted, mut out, 0x21).to_i64() }) != 0 { return 0 }
     let r = std.bytes.Reader.new(out)
     let len = r.u32_le() ?? 0
     let _ = r.skip(16)
     let mask = r.u32_le() ?? 0
-    if len < 32 || mask != 8 { return 0 }
-    std.num.min(r.u64_le() ?? 0, std.num.min(i.size, i.blocks))
+    if len < 40 || mask != 0x208 { return 0 }
+    let private = r.u64_le() ?? 0
+    let flags = r.u64_le() ?? 1
+    // EF_MAY_SHARE_BLOCKS or EF_SHARES_ALL_BLOCKS: this file has been cloned at some point.
+    let most = std.num.min(i.size, i.blocks)
+    if flags & 0x41 == 0 { most } else { std.num.min(private, most) }
 }
 
 /// Room never reads a file that would first have to come back from the cloud.
@@ -136,6 +145,16 @@ fn free_space(path: str) -> u64 needs { Darwin } {
     let v = Volume { words: [0u64; 280] }
     if c(path, { p => Darwin.statfs(p, mut v).to_i64() }) != 0 { return 0 }
     (v.words[0] & 0xffff_ffff) * v.words[3]
+}
+
+/// Free space as Finder counts it: what is empty now plus what macOS clears by itself when an app
+/// needs room, mostly Time Machine snapshots.
+fn free_on_demand(path: str) -> u64 needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    let k = ns("NSURLVolumeAvailableCapacityForImportantUsageKey")
+    let .Some(d) = Cocoa.values(url(path), Cocoa.list(Cocoa.arrays(), k), .None) else { return 0 }
+    if Cocoa.get(d, k) is .Some(v) { Cocoa.number(v) } else { 0 }
 }
 
 /// Another process has `path` open. More than 127 answers, or no answer, also counts as open.

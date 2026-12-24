@@ -222,3 +222,44 @@ test "a deletion breaks apart where it was and never flies to iCloud" {
     for _ in 0..40 { let _ = a.advance(0.05) }
     assert !a.blocks().any({ b => b.kind == 1 })
 }
+test "only a checkout Git could rebuild exactly may go, and its branch stays" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let main = "${h.user}/repo"
+        folder(main)?
+        write("$main/.gitignore", "node_modules/\n.env\n")?
+        write("$main/a.txt", "a")?
+        for a in ["init -q -b main", "add -A", "-c user.name=t -c user.email=t@t commit -qm one", "worktree add -q -b idle ../idle", "worktree add -q -b dirty ../dirty", "worktree add -q -b secret ../secret", "worktree add -q -b fresh ../fresh", "worktree add -q --detach ../loose"] { run_git(main, a)? }
+        folder("${h.user}/idle/node_modules/x")?
+        write_old("${h.user}/idle/node_modules/x/big.bin", 2)?
+        write("${h.user}/dirty/a.txt", "changed")?
+        write("${h.user}/secret/.env", "KEY=1")?
+        for n in ["idle", "dirty", "secret", "loose"] { age("${h.user}/$n")?; age("$main/.git/worktrees/$n")? }
+        let c = Config { keepFree: "9000 TB", repo: .Some("~/repo"), folders: [], rules: [Rule { id: "checkouts", mode: "automatic", hours: 168, batch: 10 }] }
+        save_config(h, c)?
+        let s = look_around(h, c, 168)?
+        for (n, why) in [("idle", ""), ("dirty", "unsaved work"), ("secret", "ignored files that exist only there"), ("loose", "not on a branch"), ("fresh", "recent"), ("repo", "main checkout")] {
+            assert (try { spare_checkout(h, "${h.user}/$n", main, [], s)?; "" } catch { Stop { why } => why }) == why
+        }
+        spare_checkout(h, "${h.user}/secret", main, [".env"], s)?
+        remove_checkout(h, c, "${h.user}/idle", 168, 9_000_000_000_000_000)?
+        assert !there("${h.user}/idle")? && there("${h.user}/secret/.env")? && there("$main/a.txt")?
+        assert !git(main, ["rev-parse", "refs/heads/idle"])?.is_empty()
+        assert !there("$main/.git/worktrees/idle")?
+    }
+}
+fn run_git(root: str, line: str) needs { std.sys.Process } fails { Stop } { let _ = git(root, line.split(" "))? }
+test "a file in a snapshot counts as its own, a clone does not" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let f = "${h.user}/one.bin"
+        write_old(f, 2)?
+        assert private_bytes(f, info(f)?) == 2 << 20
+        clone_file(f, "${h.user}/two.bin")?
+        assert private_bytes(f, info(f)?) == 0 && private_bytes("${h.user}/two.bin", info("${h.user}/two.bin")?) == 0
+    }
+}

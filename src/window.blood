@@ -15,7 +15,7 @@ fn deeds(h: Home) -> Vec<Deed> needs { Mac } {
     out
 }
 fn gather(h: Home) -> Facts needs { Mac } {
-    let f = Facts { free: free_space(h.user), now: latest(h), deeds: deeds(h), reports: reports(h), paused: paused_until(h), on: installed(h), at: now() }
+    let f = Facts { free: free_space(h.user), demand: free_on_demand(h.user), now: latest(h), deeds: deeds(h), reports: reports(h), paused: paused_until(h), on: installed(h), at: now() }
     let (points, marks) = history(h, 7)
     f.points = move points
     f.marks = move marks
@@ -29,6 +29,19 @@ fn gather(h: Home) -> Facts needs { Mac } {
             if r is .Some(i) { x.used = rs[i].used ?? 0; x.known = rs[i].used.is_some(); x.problem = rs[i].problem.clone() }
             f.folders.push(move x)
         }
+        // Big folders the settings say nothing about still belong in the picture.
+        let mine = [h.expand(w.path ?? "").split("/*")[0].clone() for w in c.folders if w.path.is_some()]
+        for x in surveyed(h) {
+            let p = h.expand(x.path)
+            let bytes = x.own
+            if x.name == TREES { for r in f.folders { if c.folders.any({ w => w.name == r.name && w.group == Option.Some("outputs") }) { bytes = bytes.saturating_sub(r.used) } } } else {
+                if mine.any({ m => within(p, m) }) { continue() }
+                for i in 0..c.folders.len() { if c.folders[i].path is .Some(q) { if within(h.expand(q), p) { for r in f.folders { if r.name == c.folders[i].name { bytes = bytes.saturating_sub(r.used) } } } } }
+            }
+            if bytes < 2_000_000_000 { continue() }
+            let who = match x.kind { "yours" => "Only you can judge what here can go.", "app" => "Its app manages this space.", _ => "This can be made or downloaded again." }
+            f.folders.push(Folder { name: x.name.clone(), used: bytes, limit: bytes * 3, known: true, note: "$who${if x.hint.is_empty() { "" } else { " Try: ${x.hint}." }}", problem: "", watched: false })
+        }
         f.folders.sort_by({ (a: Folder, b: Folder) -> std.Ordering => { let (p, q) = (a.used > a.limit, b.used > b.limit); if p != q { if p { .Less } else { .Greater } } else { b.used.cmp(a.used) } } })
         f.rules = c.rules
     } catch { Stop { why } => f.trouble = why }
@@ -41,9 +54,10 @@ fn refresh_sizes(h: Home) needs { Mac } {
     let fresh = !rs.is_empty() && rs.all({ r => r.at + 600_000 > now_ms() })
     if !fresh { try { let _ = measure_all(h, read_config(h)?)? } catch { Stop { why } => { let _ = why } } }
 }
-fn perform(h: Home, t: Task) -> str needs { Mac } {
+fn perform(h: Home, t: Task) -> str needs { Mac, std.tasks.Tasks } {
     try {
         match t {
+            .Ask => { copy_text(advice(h)?)?; return "copied" }
             // A restore needs downloads switched on for its whole process, so it gets its own.
             .Bring { id } => { bring(id)? }
             .Pause(n) => pause(h, n)?
@@ -109,7 +123,8 @@ fn watch(h: Home, news: std.sync.Channel<News>) needs { Mac, std.tasks.Tasks } {
         continue()
     }
 }
-fn measuring(h: Home) needs { Mac, std.tasks.Tasks } { loop { refresh_sizes(h); try { std.tasks.sleep(std.time.millis(30_000))? } catch { std.tasks.Cancelled { .. } => return }; continue() } }
+/// The wider survey runs once a week. It reads sizes only, in a fixed list of places.
+fn measuring(h: Home) needs { Mac, std.tasks.Tasks } { loop { refresh_sizes(h); let old = try { info(h.file("survey.json"))?.modified < now() - 7 * DAY } catch { Stop { .. } => true }; if old { try { let _ = survey(h, false)? } catch { Stop { why } => { let _ = why } } }; try { std.tasks.sleep(std.time.millis(30_000))? } catch { std.tasks.Cancelled { .. } => return }; continue() } }
 fn working(h: Home, work: std.sync.Channel<Task>, done: std.sync.Channel<str>) needs { Mac, std.tasks.Tasks } {
     loop {
         let t = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => return }
@@ -126,8 +141,8 @@ fn show(mut a: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, news: std.sync.
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
         let open = sh.poll_inputs_with(if moving { 1 } else { 120 }, mut into, mut scene, mut a, ui.OutlineText {}, draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
         if !open { return }
-        for t in std.mem.replace(mut a.tasks, []) { let _ = work.try_send(match t { .Bring { id } => .Bring { id: id.clone() }, .Pause(n) => .Pause(n), .Switch { id, on } => .Switch { id: id.clone(), on } }) }
-        while done.try_recv() is .Ok(s) { said = move s; a.waiting = ""; scene.invalidate() }
+        for t in std.mem.replace(mut a.tasks, []) { let _ = work.try_send(match t { .Ask => .Ask, .Bring { id } => .Bring { id: id.clone() }, .Pause(n) => .Pause(n), .Switch { id, on } => .Switch { id: id.clone(), on } }) }
+        while done.try_recv() is .Ok(s) { if s == "copied" { a.asked = 1.0 } else { said = move s; if a.asked == 0.0 { a.asked = -1.0 }; a.waiting = "" }; moving = true; scene.invalidate() }
         while news.try_recv() is .Ok(n) {
             let f = match move n {
                 .All(f) => move f

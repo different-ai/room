@@ -165,7 +165,10 @@ fn restore(h: Home, id: str) -> Moved needs { Mac } fails { Stop } {
 
 fn has_extension(name: str, list: [str]) -> bool { let l = std.text.ascii_lower_str(name); for e in list { if l.ends_with(e) { return true } }; false }
 
-struct Queue { items: Vec<Item>, conflicts: u64, problems: Vec<str> }
+struct Queue { items: Vec<Item>, conflicts: u64, problems: Vec<str>, kept: Vec<Kept> = [] }
+/// Something a rule looked at and left alone, and why.
+struct Kept { rule: str, why: str, bytes: u64 }
+fn Queue.keep(mut q: Queue, r: Rule, why: str, bytes: u64) { q.kept.push(Kept { rule: r.id.clone(), why: why.clone(), bytes }) }
 /// Direct files one archive rule may move, oldest first.
 fn candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac } fails { Stop } {
     let (folder, kinds, smallest): (str, Vec<str>, u64) = match r.id {
@@ -180,12 +183,13 @@ fn candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac } fails
         if !plain(name) || !has_extension(name, kinds) || !name.starts_with(r.prefix) { continue() }
         let p = "$dir/$name"
         let .Some(i) = look(p)? else { continue() }
-        if i.kind != .File || i.links != 1 || i.size == 0 || i.offline() || i.used() >= cutoff { continue() }
-        if protected(h, p, i, marked, false) || pinned(h, folder, name) || synced(p) { continue() }
-        if there("${cloud_of(h, folder)}/$name")? { q.conflicts += 1; continue() }
+        if i.kind != .File || i.size == 0 || i.offline() { continue() }
+        if i.used() >= cutoff { q.keep(r, "used too recently", i.blocks); continue() }
+        if i.links != 1 || protected(h, p, i, marked, false) || pinned(h, folder, name) || synced(p) { q.keep(r, "pinned, tagged or linked", i.blocks); continue() }
+        if there("${cloud_of(h, folder)}/$name")? { q.conflicts += 1; q.keep(r, "same name already in iCloud", i.blocks); continue() }
         let private = private_bytes(p, i)
-        if private < smallest { continue() }
-        if busy(p) { continue() }
+        if private < smallest { q.keep(r, if private == 0 { "shares its space with a copy" } else { "small" }, i.blocks); continue() }
+        if busy(p) { q.keep(r, "in use", i.blocks); continue() }
         q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: name.clone(), bytes: i.size, private, used: i.used(), identity: i.identity() })
     }
 }
@@ -218,7 +222,7 @@ fn queue(h: Home, c: Config, review: bool) -> Queue needs { Mac } {
         // A budgeted folder gives up only what it needs to get back under its limit.
         let left = overage(h, c, r.id) ?? 0xffff_ffff_ffff
         let taken: u64 = 0
-        for i in move mine { if left == 0 || taken >= r.batch { break }; left = left.saturating_sub(i.private); taken += 1; q.items.push(move i) }
+        for i in move mine { if left == 0 || (!review && taken >= r.batch) { break }; left = left.saturating_sub(i.private); taken += 1; q.items.push(move i) }
     }
     q
 }
@@ -243,13 +247,15 @@ fn run(h: Home) needs { Mac } fails { Stop } {
     tell(h, mut n, outcome.0, outcome.1)?
     note_space(h, "", 0, 0)
 }
-fn wanted(h: Home, goal: u64) -> bool needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, Darwin } { free_space(h.user) < goal && paused_until(h) == 0 }
+/// Still short of the goal, counting what is already on its way back.
+fn wanted(h: Home, goal: u64) -> bool needs { Mac } { let free = free_space(h.user); free < goal && paused_until(h) == 0 && free + on_the_way(h) < goal }
+fn enough(h: Home) -> str needs { Mac } { let late = on_the_way(h); if late == 0 { "Goal reached" } else { "Enough is cleared. ${size(late)} appears when Time Machine drops its snapshots, within a day" } }
 fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } fails { Stop } {
     if paused_until(h) > 0 { return ("paused", "Paused") }
     if free_space(h.user) >= goal { return ("met", "Goal reached") }
     tell(h, mut n, "working", "Looking for things that can be made again")?
     let _ = clean_all(h, c, goal, true, mut n)
-    if !wanted(h, goal) { return ("met", "Goal reached") }
+    if !wanted(h, goal) { return ("met", enough(h)) }
     tell(h, mut n, "working", "Looking for files to archive")?
     let q = queue(h, c, false)
     n.count = q.items.len()
@@ -275,7 +281,7 @@ fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } f
         n.released += i.private
         note_space(h, "", 0, 0)
     }
-    if free_space(h.user) >= goal { return ("met", "Goal reached") }
+    if !wanted(h, goal) { return ("met", enough(h)) }
     if skipped > 0 { return ("blocked", "$skipped files do not fit in iCloud") }
     if !q.problems.is_empty() { return ("idle", q.problems[0].clone()) }
     ("idle", if n.done > 0 { "Moved everything that qualifies" } else { "Nothing is safe to move right now" })

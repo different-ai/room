@@ -76,7 +76,7 @@ fn header(a: App, mut v: ui.View<Msg>) {
             .Show(t) => { if t == a.tab { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.95, 8.0) } else if over { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.45, 8.0) }; centred(mut v, z, if t == a.tab { INK } else { SOFT }) }
             .Filter(i) => { if i == a.filter { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.95, 8.0) } else if over { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.45, 8.0) }; centred(mut v, z, if i == a.filter { INK } else { SOFT }) }
             .Restart | .Play => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, if over { 0x2b3038 } else { INK }, 1.0, 9.0); centred(mut v, z, 0xffffff) }
-            .Leave | .Pause | .Bring(_) => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, if over { 1.0 } else { 0.78 }, 9.0); centred(mut v, z, INK) }
+            .Leave | .Pause | .Bring(_) | .Ask => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, if over { 1.0 } else { 0.78 }, 9.0); centred(mut v, z, INK) }
             _ => {}
         }
     }
@@ -91,7 +91,8 @@ fn App.sentence(a: App) -> str {
     if f.paused > 0 { return "Paused. Nothing will move until you resume." }
     if !f.on { return if f.older { "An earlier version of Room is doing the background checks." } else { "Room is not checking in the background. Run: room start" } }
     if f.free >= f.goal { return "Room has stopped until space runs low again." }
-    if f.now.note.is_empty() { "Waiting for the first check." } else { "${f.now.note}." }
+    let more = if f.demand > f.free + 5_000_000_000 { " macOS can clear ${size(f.demand - f.free)} more by itself when an app needs it." } else { "" }
+    if f.now.note.is_empty() { "Waiting for the first check.$more" } else { "${f.now.note}.$more" }
 }
 fn space(a: App, mut v: ui.View<Msg>) {
     let f = a.facts()
@@ -135,7 +136,7 @@ fn space(a: App, mut v: ui.View<Msg>) {
     text(mut v, "$unit free", 38.0 + wide(mut v, n, 72.0, ui.FACE_SEMIBOLD), 114.0, 22.0, SOFT, ui.FACE_MEDIUM)
     let short = f.goal.to_f32() - free
     text(mut v, if short < 5.0e6 { "You have your ${size(f.goal)}." } else { "${size(short.to_u64())} short of your ${size(f.goal)} goal." }, 33.0, 156.0, 15.0, INK, ui.FACE_MEDIUM)
-    if !a.demo { let _ = wrap(mut v, a.sentence(), 33.0, 180.0, 235.0, 13.5, SOFT, 2) }
+    if !a.demo { let _ = wrap(mut v, a.sentence(), 33.0, 180.0, 250.0, 13.0, SOFT, 4) }
     side(a, mut v)
     chart(a, mut v)
 }
@@ -174,7 +175,7 @@ fn side(a: App, mut v: ui.View<Msg>) {
         if i == a.pick { box(mut v, z.at.x, y, z.at.w, 32.0, 0xffffff, 0.92, 9.0) } else if hot == Option.Some(i) { box(mut v, z.at.x, y, z.at.w, 32.0, 0xffffff, 0.45, 9.0) }
         let used = a.used(i)
         let bad = w.known && used > w.limit.to_f32()
-        text(mut v, fit(mut v, w.name, r - x - 92.0, 14.0, ui.FACE_MEDIUM), x, y + 7.0, 14.0, INK, ui.FACE_MEDIUM)
+        text(mut v, fit(mut v, w.name, r - x - 92.0, 14.0, ui.FACE_MEDIUM), x, y + 7.0, 14.0, if w.watched { INK } else { SOFT }, ui.FACE_MEDIUM)
         right(mut v, if w.known { size(used.to_u64()) } else { "–" }, r, y + 7.0, 14.0, if bad { HOT } else { SOFT }, if bad { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
     }
     let y = 112.0 + 33.0 * a.rows().to_f32() + 18.0
@@ -184,9 +185,9 @@ fn side(a: App, mut v: ui.View<Msg>) {
     let w = f.folders[a.pick]
     text(mut v, fit(mut v, w.name, r - x, 17.0, ui.FACE_SEMIBOLD), x, y + 18.0, 17.0, INK, ui.FACE_SEMIBOLD)
     let used = a.used(a.pick)
-    text(mut v, if w.known { "${size(used.to_u64())} of a ${size(w.limit)} budget" } else { if w.problem == "not measured yet" { "Not measured yet" } else { "Could not measure: ${w.problem}" } }, x, y + 44.0, 14.0, SOFT, ui.FACE_REGULAR)
-    if w.known { meter(mut v, x, y + 72.0, r - x, used, w.limit.to_f32()) }
-    if !w.note.is_empty() { let _ = wrap(mut v, w.note, x, y + 92.0, r - x, 13.5, SOFT, std.num.max(1, ((a.h - y - 150.0) / 19.2).to_u64())) }
+    text(mut v, if !w.watched { "Not in your settings yet" } else if w.known { "${size(used.to_u64())} of a ${size(w.limit)} budget" } else { if w.problem == "not measured yet" { "Not measured yet" } else { "Could not measure: ${w.problem}" } }, x, y + 44.0, 14.0, SOFT, ui.FACE_REGULAR)
+    if w.known && w.watched { meter(mut v, x, y + 72.0, r - x, used, w.limit.to_f32()) }
+    if !w.note.is_empty() { let _ = wrap(mut v, w.note, x, y + (if w.watched { 92.0 } else { 72.0 }), r - x, 13.5, SOFT, std.num.max(1, ((a.h - y - 175.0) / 19.2).to_u64())) }
 }
 fn meter(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, used: f32, limit: f32) {
     let k = w / std.num.max(used, limit)

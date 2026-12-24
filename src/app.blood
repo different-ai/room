@@ -2,16 +2,16 @@
 namespace room
 
 @derive(Copy, Eq) enum Tab { Space, Activity, Rules }
-@derive(Copy, Eq) enum Act { Show(Tab), Play, Restart, Leave, Pause, Pick(u64), Bring(u64), Switch(u64), Filter(u64) }
+@derive(Copy, Eq) enum Act { Show(Tab), Play, Restart, Leave, Pause, Pick(u64), Bring(u64), Switch(u64), Filter(u64), Ask }
 @derive(Copy, Eq) enum Msg { Move { x: f32, y: f32 }, Down { x: f32, y: f32 }, Up { x: f32, y: f32 }, Away, Wheel(f32), Step(i64), Do(Act) }
 /// Work the window hands to the background. It never edits a file itself.
-enum Task { Bring { id: str }, Pause(u64), Switch { id: str, on: bool } }
+enum Task { Ask, Bring { id: str }, Pause(u64), Switch { id: str, on: bool } }
 
 /// One line in Activity: a file sent away or brought back, or a cleanup.
 struct Deed { at: i64, what: str, place: str, bytes: u64, state: str, id: str, away: bool, deleted: bool }
-struct Folder { name: str, used: u64, limit: u64, known: bool, note: str, problem: str }
+struct Folder { name: str, used: u64, limit: u64, known: bool, note: str, problem: str, watched: bool = true }
 struct Facts {
-    free: u64 = 0, goal: u64 = 100_000_000_000, folders: Vec<Folder> = [], now: Now = Now {}, deeds: Vec<Deed> = []
+    free: u64 = 0, demand: u64 = 0, goal: u64 = 100_000_000_000, folders: Vec<Folder> = [], now: Now = Now {}, deeds: Vec<Deed> = []
     points: Vec<Point> = [], marks: Vec<Mark> = [], rules: Vec<Rule> = [], reports: Vec<Report> = [], paused: u64 = 0, on: bool = false, older: bool = false, trouble: str = "", at: i64 = 0
 }
 struct Zone { at: ui.Rect, act: Act, label: str = "" }
@@ -23,7 +23,7 @@ struct App {
     real: Facts, sample: Facts, demo: bool, only: bool, w: f32, h: f32
     tab: Tab = .Space, pick: u64 = 0, mx: f32 = -1.0, my: f32 = -1.0, scroll: f32 = 0.0
     time: f32 = 0.0, hold: bool = false, clock: f32 = 0.0, intro: f32 = 0.0, yaw: f32 = 0.0, grab: Option<f32> = .None, turned: f32 = 0.0, dragged: bool = false
-    free: f32 = -1.0, travel: f32 = 0.0, tasks: Vec<Task> = [], waiting: str = "", filter: u64 = 0, sure: Option<u64> = .None, crumble: f32 = 0.0, crumbs: str = "", last: str = "", headless: bool = false
+    free: f32 = -1.0, travel: f32 = 0.0, tasks: Vec<Task> = [], waiting: str = "", filter: u64 = 0, sure: Option<u64> = .None, crumble: f32 = 0.0, crumbs: str = "", last: str = "", asked: f32 = -1.0, headless: bool = false
 }
 fn App.facts(a: App) -> view Facts { if a.demo { a.sample } else { a.real } }
 fn App.wide(a: App) -> f32 { a.w - (if a.w < 1120.0 { 296.0 } else { 344.0 }) }
@@ -52,7 +52,7 @@ fn App.blocks(a: App) -> Vec<Block> {
     let total: f32 = 0.0
     for i in 0..f.folders.len() { if f.folders[i].known { total += a.used(i) } }
     // Anything under half a percent would be a speck. It stays in the list.
-    for i in 0..f.folders.len() { if f.folders[i].known && a.used(i) > total * 0.005 && who.len() < 18 { who.push(i); sizes.push(if a.demo { f.folders[i].used.to_f32() } else { a.used(i) }) } }
+    for i in 0..f.folders.len() { if f.folders[i].known && a.used(i) > total * (if a.demo { 0.005 } else { 0.012 }) && who.len() < 18 { who.push(i); sizes.push(if a.demo { f.folders[i].used.to_f32() } else { a.used(i) }) } }
     let order = [i for i in 0..who.len()]
     order.sort_by({ (x: u64, y: u64) -> std.Ordering => if sizes[x] > sizes[y] { .Less } else if sizes[x] < sizes[y] { .Greater } else { .Equal } })
     let plan = floor_plan([sizes[i] for i in order], LOT)
@@ -63,7 +63,7 @@ fn App.blocks(a: App) -> Vec<Block> {
         let rise = ease(a.intro * 1.9 - k.to_f32() * 0.07)
         let gap = std.num.min(0.09, std.num.min(r.w, r.h) * 0.12)
         let lit: f32 = if over == Option.Some(i) { 1.0 } else if a.pick == i { 0.7 } else { 0.0 }
-        out.push(Block { folder: i, x: r.x + gap, z: r.y + gap, w: r.w - 2.0 * gap, d: r.h - 2.0 * gap, y: 0.0, h: std.num.max(0.02, stand(a.used(i), f.folders[i].limit.to_f32()) * rise), tint: CALM[k % 6], focus: lit, kind: 0 })
+        out.push(Block { folder: i, x: r.x + gap, z: r.y + gap, w: r.w - 2.0 * gap, d: r.h - 2.0 * gap, y: 0.0, h: std.num.max(0.02, stand(a.used(i), f.folders[i].limit.to_f32()) * rise), tint: if f.folders[i].watched { CALM[k % 6] } else { 0xf4f4f2 }, focus: lit, kind: 0 })
     }
     if a.parcel(out) is .Some(p) { out.push(p) }
     for c in a.crumbling(out) { out.push(c) }
@@ -115,7 +115,7 @@ fn App.hovered(a: App) -> Option<u64> {
 
 // ---- where things are
 
-fn App.rows(a: App) -> u64 { std.num.min(a.facts().folders.len(), ((a.h - 404.0) / 33.0).to_u64()) }
+fn App.rows(a: App) -> u64 { std.num.min(a.facts().folders.len(), ((a.h - (if a.demo { 404.0 } else { 470.0 })) / 33.0).to_u64()) }
 fn App.first(a: App) -> u64 { let n = a.rows(); if n == 0 || a.pick < n { 0 } else { a.pick + 1 - n } }
 /// Everything that can be clicked. Drawing and clicking both read this list.
 fn App.zones(a: App) -> Vec<Zone> {
@@ -137,6 +137,7 @@ fn App.zones(a: App) -> Vec<Zone> {
     if a.tab == .Space {
         let left = a.wide() + 8.0
         for i in a.first()..a.first() + a.rows() { out.push(Zone { at: ui.Rect.new(left, 112.0 + 33.0 * (i - a.first()).to_f32(), a.w - left - 18.0, 33.0), act: .Pick(i) }) }
+        if !a.demo { out.push(Zone { at: ui.Rect.new(a.wide() + 20.0, a.h - 58.0, a.w - a.wide() - 50.0, 34.0), act: .Ask, label: if a.asked < 0.0 { "Copy setup prompt" } else if a.asked < 1.0 { "Preparing…" } else { "Copied. Paste it into your agent" } }) }
     } else if a.tab == .Activity {
         let names: [str; 3] = ["Everything", "In iCloud", "Deleted"]
         let at: [f32; 4] = [0.0, 98.0, 184.0, 262.0]
@@ -188,6 +189,7 @@ fn App.act(mut a: App, msg: Msg) {
             .Pause => a.tasks.push(.Pause(if a.real.paused > 0 { 0 } else { 1 }))
             .Pick(i) => a.pick = i
             .Bring(i) => { let id = a.real.deeds[i].id.clone(); a.waiting = id.clone(); a.tasks.push(.Bring { id }) }
+            .Ask => { if a.asked < 0.0 { a.asked = 0.0; a.tasks.push(.Ask) } }
             .Filter(i) => { a.filter = i; a.scroll = 0.0 }
             .Switch(i) => {
                 let on = a.real.rules[i].mode != "automatic"
@@ -216,7 +218,8 @@ fn App.advance(mut a: App, dt: f32) -> bool {
     let moving = !a.real.now.name.is_empty() || a.crumble > 0.0
     let aim: f32 = match a.real.now.stage { "Checking" => 0.05, "Uploading" => 0.80, "Verifying" => if a.real.now.back { 0.45 } else { 0.90 }, "Freeing space" => 1.0, "Downloading" => 0.80, _ => if a.real.now.back { 1.0 } else { 0.0 } }
     a.travel = if moving { mix(a.travel, aim, std.num.min(1.0, dt * 1.3)) } else if a.real.now.back { 1.0 } else { 0.0 }
-    settling || shift || moving
+    if a.asked >= 1.0 { a.asked += dt; if a.asked > 7.0 { a.asked = -1.0 } }
+    settling || shift || moving || a.asked >= 1.0
 }
 
 /// The example has no names, sizes or paths from a real Mac.

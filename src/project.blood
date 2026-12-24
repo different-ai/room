@@ -125,10 +125,11 @@ fn project_candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac
     let cutoff = now() - r.hours.to_i64() * HOUR
     for n in names(root)? {
         let top = "$root/$n"
-        if !matches_project(folder, top) || open.contains(top) || pinned(h, folder, "$n.zip") { continue() }
-        let t = try { walk(h, top, cutoff, .Project, marked)? } catch { Stop { .. } => continue() }
-        if t.private < 50_000_000 { continue() }
-        if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { q.conflicts += 1; continue() }
+        if !matches_project(folder, top) { continue() }
+        if open.contains(top) || pinned(h, folder, "$n.zip") { q.keep(r, "in use or pinned", 0); continue() }
+        let t = try { walk(h, top, cutoff, .Project, marked)? } catch { Stop { why } => { q.keep(r, if why == "recent" { "used too recently" } else { why }, size_up(top, now() + 30 * 1_000_000_000).own); continue() } }
+        if t.private < 50_000_000 { q.keep(r, "small", t.private); continue() }
+        if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { q.conflicts += 1; q.keep(r, "same name already in iCloud", t.private); continue() }
         q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: "$n.zip", bytes: t.bytes, private: t.private, used: info(top)?.modified, identity: state_hash(t.parts) })
     }
     if snapshots()? != before { fail Stop { why: "disk snapshots changed while checking" } }
@@ -168,7 +169,7 @@ fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { S
     let dir = staging(h, i.folder)?
     let marked = pins(h)?
     app_closed(i.folder)?
-    if free_space(h.user) < i.bytes * 2 + 3_000_000_000 { fail Stop { why: "not enough space to test the package" } }
+    if free_space(h.user) < i.bytes * 2 + 10_000_000_000 { fail Stop { why: "not enough space to test the package" } }
     stage(h, mut n, "Checking")?
     let t = walk(h, top, 0x7fff_ffff_ffff_ffff, .Project, marked)?
     if state_hash(t.parts) != i.identity { fail Stop { why: "changed since it was checked" } }

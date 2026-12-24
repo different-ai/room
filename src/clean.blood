@@ -5,7 +5,7 @@
 /// the listed files removed one at a time. If anything differs it goes back where it was.
 namespace room
 
-@derive(std.Json) struct Report { id: str, items: u64 = 0, bytes: u64 = 0, kept: u64 = 0, note: str = "", at: u64 = 0, applied: bool = false }
+@derive(std.Json) struct Report { id: str, items: u64 = 0, bytes: u64 = 0, kept: u64 = 0, why: Vec<str> = [], note: str = "", at: u64 = 0, applied: bool = false }
 struct Target { site: str, path: str }
 /// What one rule knows while it works.
 struct Scene { roots: Vec<Checkout>, open: std.Set<str>, running: str, marked: Vec<str>, cutoff: i64 }
@@ -67,6 +67,7 @@ fn targets(h: Home, id: str, s: Scene) -> Vec<Target> needs { Mac } fails { Stop
                 }
             }
         }
+        "checkouts" => for c in s.roots { if c.usable { out.push(Target { site: c.path.clone(), path: c.path.clone() }) } }
         "temp" => for p in folders_in("${temp_root(h)?}/opencode") { out.push(Target { site: p.clone(), path: p.clone() }) }
         "whisper" => for m in whisper() { let p = "${h.user}/.cache/whisper/${m.name}"; if is_file(h, p) { out.push(Target { site: p.clone(), path: p }) } }
         "diffusion" => for m in diffusion() { let p = "${h.user}/.diffusionbee/downloads/${m.name}"; if local_folder(h, p) { out.push(Target { site: p.clone(), path: p }) } }
@@ -102,6 +103,53 @@ fn targets(h: Home, id: str, s: Scene) -> Vec<Target> needs { Mac } fails { Stop
         _ => {}
     }
     out
+}
+/// Ignored folders any build can make again. Anything else ignored, such as `.env` or test results,
+/// exists only here and keeps its checkout.
+const REMADE: [str; 15] = ["node_modules", "dist", "out", "target", "build", ".next", ".turbo", "coverage", ".cache", ".vite", ".DS_Store", ".blood", "__pycache__", ".pnpm-store", "tsconfig.tsbuildinfo"]
+/// A worktree can go when Git could rebuild it exactly: a branch holds every commit, nothing is
+/// changed, new or ignored beyond build output, and nobody has touched it since the cutoff.
+///
+/// `remade` holds the paths a person has named as generated in this repository.
+fn spare_checkout(h: Home, root: str, main: str, remade: [str], s: Scene) needs { Mac } fails { Stop } {
+    if root == main { fail Stop { why: "main checkout" } }
+    if !checkout_ready(h, root) || info("$root/.git")?.kind != .File { fail Stop { why: "not a worktree" } }
+    if !s.quiet(root) { fail Stop { why: "in use" } }
+    if protected(h, root, info(root)?, s.marked, false) || there("$root/.room-pin")? || there("$root/.keep")? { fail Stop { why: "protected" } }
+    if s.roots.any({ c => c.path != root && within(c.path, root) }) { fail Stop { why: "nested checkout" } }
+    if git(root, ["rev-parse", "--show-toplevel"])?.trim() != root { fail Stop { why: "not a worktree" } }
+    try { let _ = git(root, ["symbolic-ref", "-q", "HEAD"])? } catch { Stop { .. } => fail Stop { why: "not on a branch" } }
+    for e in git(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--ignore-submodules=none"])?.split("\0") {
+        if e.is_empty() { continue() }
+        if !e.starts_with("!! ") { fail Stop { why: "unsaved work" } }
+        let rel = e[3..if e.ends_with("/") { e.len() - 1 } else { e.len() }].clone()
+        if !has(REMADE, leaf(rel)) && !has(remade, rel) { fail Stop { why: "ignored files that exist only there" } }
+    }
+    let index = git(root, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().clone()
+    if std.num.max(info(index)?.modified, info(root)?.used()) >= s.cutoff { fail Stop { why: "recent" } }
+    // Any newer file inside means someone, or something, still works here.
+    let todo: Vec<str> = [root.clone()]
+    while next(mut todo) is .Some(dir) {
+        for n in names(dir)? {
+            let p = "$dir/$n"
+            if has(REMADE, n) || n == ".git" || has(remade, p[root.len() + 1..p.len()].clone()) { continue() }
+            let i = info(p)?
+            if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } }
+            if i.kind == .Folder { todo.push(move p) }
+        }
+    }
+}
+/// Git does the removing, without force, so its own checks have the last word.
+fn remove_checkout(h: Home, c: Config, root: str, hours: u64, goal: u64) needs { Mac } fails { Stop } {
+    let s = look_around(h, c, hours)?
+    let main = h.expand(c.repo ?? "")
+    if !s.roots.any({ x => x.path == root && x.usable }) { fail Stop { why: "changed" } }
+    spare_checkout(h, root, main, c.remade, s)?
+    if read_config(h)?.automatic("checkouts").is_none() || !wanted(h, goal) { fail Stop { why: "no longer needed" } }
+    let branch = git(root, ["symbolic-ref", "HEAD"])?.trim().clone()
+    let tip = git(root, ["rev-parse", "HEAD"])?.trim().clone()
+    let _ = tool("/usr/bin/git", ["-C", main.clone(), "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--", root.clone()], 900)?
+    if git(main, ["rev-parse", branch])?.trim() != tip { fail Stop { why: "the branch moved while its checkout was removed" } }
 }
 fn process_alive(pid: str) -> bool needs { std.sys.Process } { try { std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)?; true } catch { std.os.Errno { code } => code != 3 } }
 fn tracked_nothing(root: str, rel: str) -> bool needs { std.sys.Process } { try { git(root, ["rev-parse", "--show-toplevel"])?.trim() == root && git(root, ["ls-files", "-z", "--", rel.clone()])?.is_empty() } catch { Stop { .. } => false } }
@@ -201,8 +249,13 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Rep
         for t in targets(h, r.id, s)? {
             if out.items >= r.batch || (over is .Some(n) && out.bytes >= n) || (apply && !wanted(h, goal)) { break }
             let freed: Option<u64> = try {
-                verify(h, r.id, t, s)?
-                let tree = walk(h, t.path, s.cutoff, if r.id == "temp" { .Temp } else { .Cache }, s.marked)?
+                let tree = if r.id == "checkouts" {
+                    spare_checkout(h, t.path, h.expand(c.repo ?? ""), c.remade, s)?
+                    Tree { parts: [], bytes: 0, private: size_up(t.path, now() + HOUR).own }
+                } else {
+                    verify(h, r.id, t, s)?
+                    walk(h, t.path, s.cutoff, if r.id == "temp" { .Temp } else { .Cache }, s.marked)?
+                }
                 if tree.private == 0 { fail Stop { why: "nothing to free" } }
                 if apply {
                     if snapshots()? != shots { fail Stop { why: "disk snapshots changed" } }
@@ -211,10 +264,10 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Rep
                     n.folder = budget_name(c, r.id)
                     n.bytes = tree.private
                     stage(h, mut n, "Deleting")?
-                    remove(h, c, r.id, t, r.hours, goal, tree)?
+                    if r.id == "checkouts" { remove_checkout(h, c, t.path, r.hours, goal)? } else { remove(h, c, r.id, t, r.hours, goal, tree)? }
                 }
                 .Some(tree.private)
-            } catch { Stop { why } => { if out.note.is_empty() { out.note = why }; Option.None } }
+            } catch { Stop { why } => { out.why.push(why); Option.None } }
             if freed is .Some(n) { out.items += 1; out.bytes += n } else { out.kept += 1 }
         }
         ""
@@ -223,6 +276,13 @@ fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Rep
     clear_file(mut n)
     if apply && out.items > 0 { note_space(h, r.id, out.items, out.bytes) }
     out
+}
+/// "12 recent, 3 in use", most common first.
+fn Report.reasons(r: Report) -> str {
+    let seen: Vec<(str, u64)> = []
+    for w in r.why { if seen.find_index({ x => x.0 == w }) is .Some(i) { seen[i].1 += 1 } else { seen.push((w.clone(), 1)) } }
+    seen.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => b.1.cmp(a.1) })
+    std.text.join(["${x.1} ${x.0}" for x in seen], ", ")
 }
 fn reports(h: Home) -> Vec<Report> needs { std.sys.Fs } { load<Vec<Report>>(h.file("reports.json")) ?? [] }
 /// The watched folder a rule works in, so the window can show where something was deleted.

@@ -226,6 +226,34 @@ fn open_paths() -> std.Set<str> needs { std.sys.Process, Darwin } fails { Stop }
     out
 }
 fn processes() -> str needs { std.sys.Process } fails { Stop } { tool("/bin/ps", ["-axo", "command="], 10)? }
+/// When the oldest Time Machine snapshot still on this disk was made, or 0 without any.
+fn oldest_snapshot() -> i64 needs { std.sys.Process, std.sys.Clock } {
+    let said = try { tool("/usr/sbin/diskutil", ["apfs", "listSnapshots", "/System/Volumes/Data"], 10)? } catch { Stop { .. } => return 0 }
+    let oldest: i64 = 0
+    for line in said.lines() {
+        let at = line.find("com.apple.TimeMachine.") ?? line.len()
+        if at + 39 > line.len() { continue() }
+        // com.apple.TimeMachine.2026-12-23-125356.local, in local time.
+        let s = line[at + 22..at + 39].clone()
+        let day = try { std.time.days_from_civil(std.time.parse_date(s[0..10].clone())?) } catch { std.Malformed { .. } => continue() }
+        let clock = (std.num.parse_u64(s[11..17]) ?? 0).to_i64()
+        let local = day * DAY + (clock / 10_000 * 3600 + clock / 100 % 100 * 60 + clock % 100) * 1_000_000_000
+        let zone = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: local })? } catch { std.sys.IoError { .. } => 0 }
+        let t = local - zone * 1_000_000_000
+        if oldest == 0 || t < oldest { oldest = t }
+    }
+    oldest
+}
+/// Space Room has already given back that a snapshot is still holding on to. It is counted so Room
+/// stops at the goal instead of clearing more and more while the free number stands still.
+fn on_the_way(h: Home) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let since = oldest_snapshot()
+    if since == 0 { return 0 }
+    let total: u64 = 0
+    for m in moves(h) { if m.state == "released" && m.at > since { total += m.bytes } }
+    for d in deletions(h, 2) { if d.at > since { total += d.bytes } }
+    total
+}
 /// APFS snapshots keep deleted blocks alive, so a changing set makes any estimate meaningless.
 fn snapshots() -> str needs { std.sys.Process } fails { Stop } {
     let out = ""

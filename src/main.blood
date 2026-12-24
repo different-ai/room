@@ -9,6 +9,10 @@ Room keeps space free on your Mac.
   room status          Free space, goal and folders
   room plan            What each rule would do now, without doing it
   room run             Do it once, now
+  room look [folder]   What is using space, watched or not
+  room prompt          Copy a prompt that helps your agent write good settings
+  room try <file>      Preview new settings without using them
+  room use <file>      Switch to new settings, keeping the old ones
   room moves           Files Room sent to iCloud
   room deleted         What Room deleted in the last 30 days
   room back <id>       Bring one back (or: last)
@@ -36,16 +40,17 @@ fn status(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
     refresh_sizes(h)
     let free = free_space(h.user)
     let n = latest(h)
+    let demand = free_on_demand(h.user)
     say("${size(free)} free${if free >= goal { ", goal reached" } else { ", ${size(goal - free)} short of ${size(goal)}" }}")
+    if demand > free + 5_000_000_000 { say("${size(demand)} counting what macOS clears by itself when an app needs it") }
     say(if !n.name.is_empty() { "${n.stage}: ${n.name} (${size(n.bytes)})" } else if paused_until(h) > 0 { "Paused" } else if n.note.is_empty() { "No checks yet" } else { n.note.clone() })
     say(if installed(h) { "Checking every five minutes" } else if running() { "An earlier version of Room is running in the background" } else { "Not running in the background" })
     let rs = readings(h)
     if !rs.is_empty() { say("") }
     for r in rs { say("  ${pad(r.name, 24)} ${if r.used is .Some(u) { "${pad(size(u), 10)} of ${size(r.limit)}${if r.over() > 0 { "   over" } else { "" }}" } else { r.problem.clone() }}") }
 }
-fn plan(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
+fn plan(h: Home, c: Config) needs { Mac, std.sys.Stdio } fails { Stop } {
     block_downloads()?
-    let c = read_config(h)?
     let goal = parse_size(c.keepFree)?
     say("${size(free_space(h.user))} free of a ${size(goal)} goal. This is a preview: nothing moves.\n")
     let q = queue(h, c, true)
@@ -55,14 +60,21 @@ fn plan(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
             let count: u64 = 0
             let bytes: u64 = 0
             for i in q.items { if i.rule == r.id { count += 1; bytes += i.private } }
-            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if count == 0 { "nothing qualifies" } else { "$count to iCloud, ${size(bytes)}" }}")
+            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if count == 0 { "nothing qualifies" } else { "$count to iCloud, ${size(bytes)}${if count > r.batch { ", ${r.batch} at a time" } else { "" }}" }}${held(q, r.id)}")
         } else {
             let x = clean(h, c, r, goal, false, mut none)
-            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if x.items > 0 { "${x.items} to delete, ${size(x.bytes)}" } else { "nothing qualifies" }}${if x.kept > 0 { " · ${x.kept} kept (${x.note})" } else if !x.note.is_empty() { " · ${x.note}" } else { "" }}")
+            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if x.items > 0 { "${x.items} to delete, ${size(x.bytes)}" } else { "nothing qualifies" }}${if x.kept > 0 { " · kept: ${x.reasons()}" } else if !x.note.is_empty() { " · ${x.note}" } else { "" }}")
         }
     }
     if q.conflicts > 0 { say("\n  ${q.conflicts} kept because iCloud already has a file with the same name") }
     for p in q.problems { say("  $p") }
+}
+/// " · kept: 65 used too recently (29 GB)" for one archive rule.
+fn held(q: Queue, id: str) -> str {
+    let rows: Vec<(str, u64, u64)> = []
+    for k in q.kept { if k.rule == id { if rows.find_index({ x => x.0 == k.why }) is .Some(i) { rows[i].1 += 1; rows[i].2 += k.bytes } else { rows.push((k.why.clone(), 1, k.bytes)) } } }
+    rows.sort_by({ (a: (str, u64, u64), b: (str, u64, u64)) -> std.Ordering => b.2.cmp(a.2) })
+    if rows.is_empty() { "" } else { " · kept: ${std.text.join(["${x.1} ${x.0} (${size(x.2)})" for x in rows], ", ")}" }
 }
 fn list_moves(h: Home) needs { Mac, std.sys.Stdio } {
     let shown: u64 = 0
@@ -88,14 +100,18 @@ fn pin_target(h: Home, path: str) -> (str, str) needs { std.sys.Fs, std.sys.FsSy
     fail Stop { why: "Room only moves files directly inside Downloads, Desktop, Movies and project folders" }
 }
 
-fn command(h: Home, args: [str]) needs { Mac, std.sys.Stdio } fails { Stop } {
+fn command(h: Home, args: [str]) needs { Mac, std.tasks.Tasks, std.sys.Stdio } fails { Stop } {
     let arg = if args.len > 1 { args[1].clone() } else { "" }
     if args.len > 2 { fail Stop { why: "too many words. See: room help" } }
     match args[0] {
         "status" => status(h)?
-        "plan" => plan(h)?
+        "plan" => plan(h, read_config(h)?)?
+        "try" => plan(h, parse_config(read_text(arg) ?? { fail Stop { why: "cannot read $arg" } })?)?
+        "use" => { use_config(h, arg)?; say("These are your settings now. The old ones are saved next to them. See: room plan") }
+        "prompt" => { let text = advice(h)?; copy_text(text)?; say("Copied. Paste it into Claude Code, Codex, OpenCode or OpenWork.\n"); say(text) }
         "run" => { run(h)?; status(h)? }
         "tick" => tick(h)?
+        "look" => look_command(h, arg)?
         "moves" => list_moves(h)
         "deleted" => list_deleted(h)
         "back" => { let m = restore(h, arg)?; say("${m.name} is back in ${h.short(source_of(h, m.folder))} and pinned. iCloud keeps its copy.") }
