@@ -52,6 +52,38 @@ uses [room.run.ts](room.run.ts) when there is no local config.
 Run `node cli.ts config` to see the active source. In the commands below,
 `room` is shorthand for `node cli.ts` from the checkout.
 
+## Room Studio
+
+![Example Mac showing a recording being copied to iCloud in Room Studio](docs/room-studio.png)
+
+**[Watch the 17-second example](docs/room-studio.mp4)** · Room checks the rules,
+copies a recording, verifies the upload, then measures free space again. The example
+stops at 100 GB even though two folders are still over budget. It uses fictional
+data and never starts a transfer.
+
+On Apple silicon with macOS 15+, Xcode Command Line Tools and
+[Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) on your PATH:
+
+```sh
+sh studio/build.sh        # from the checkout; first build fetches pinned UI packages
+node cli.ts studio demo   # only the example, safe to present
+node cli.ts studio        # this Mac, with a Play demo button
+```
+
+The native Blood / Metal view is read-only. It uses the service's last matching
+folder measurements, the current disk reading and Room's local journal. It never
+walks the disk. Without service readings, folder sizes are unknown. Map area
+approximates each measured folder's share of tracked usage, not the whole disk.
+Small folders may only appear in the list. Height emphasizes budget pressure;
+orange means over budget, not safe to delete. The goal includes active reservations.
+
+- Select a region or folder to inspect its rule. Use ↑ / ↓ to move, **M** to
+  flatten the map, and hover the chart for hourly readings and completed actions.
+  Missing hours stay blank. Action sizes are not net changes in free space.
+- **Space** plays or pauses, **R** restarts the example and **Esc** returns to
+  live readings from the in-app demo. Click the bottom strip to seek during playback.
+- For approvals, use `room tui` → **a**. For longer history, use **6** in the TUI.
+
 ## How the rules work
 
 For example: when space runs low, move unpinned videos older than 30 days

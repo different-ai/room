@@ -1,0 +1,149 @@
+namespace studio
+
+@derive(std.Json) struct Folder { name: str, used: u64, limit: u64, known: bool, stamp: str, rule: str, detail: str }
+@derive(std.Json) struct Point { label: str, value: u64, known: bool, event: str }
+@derive(std.Json) struct Report {
+    free: u64, goal: u64, held: u64, state: str, note: str, route: str, filename: str, proof: str
+    folders: Vec<Folder>, points: Vec<Point>
+}
+@derive(Eq) enum Msg { Mouse { x: f32, y: f32, click: bool }, Exit, Play, Next, Prev, Tilt, Leave, Replay }
+const NONE: u64 = 999999
+const END: f32 = 17.0
+struct App {
+    current: Report, example: Report, standalone: bool, render: bool, demo: bool, paused: bool = false, stale: bool = false
+    w: f32, h: f32, time: f32 = 0.0, intro: f32 = 0.0, tilt: f32 = 1.0, flat: bool = false
+    pick: u64 = 0, hover: u64 = NONE, cursor: u64 = NONE, clock: f32 = 0.0
+}
+fn App.report(a: App) -> view Report { if a.demo { a.example } else { a.current } }
+fn App.finished(a: App) -> bool { a.demo && a.time >= 13.0 }
+fn App.free(a: App) -> u64 { a.report().free + (if a.finished() { 6000 } else { 0 }) }
+fn App.used(a: App, i: u64) -> u64 { a.report().folders[i].used.saturating_sub(if a.finished() && i == 0 { 6000 } else { 0 }) }
+fn App.edge(a: App) -> f32 { a.w - (if a.w < 1100.0 { 314.0 } else { 362.0 }) }
+fn App.rows(a: App) -> u64 { ((a.h - 460.0) / 38.0).to_u64() }
+fn App.first(a: App) -> u64 { a.pick / a.rows() * a.rows() }
+fn App.act(mut a: App, msg: Msg) {
+    let n = a.report().folders.len()
+    match msg {
+        .Exit => { if !a.standalone { a.demo = false; a.pick = 0 }; a.paused = true; a.hover = NONE; a.cursor = NONE }
+        .Replay => { a.demo = true; a.time = 0.0; a.paused = false; a.pick = 0; a.hover = NONE; a.cursor = NONE }
+        .Play => { if !a.demo || a.time >= END { a.act(.Replay) } else { a.paused = !a.paused } }
+        .Next => if n > 0 { a.pick = (a.pick+1)%n; a.hover = NONE }
+        .Prev => if n > 0 { a.pick = (a.pick+n-1)%n; a.hover = NONE }
+        .Tilt => a.flat = !a.flat
+        .Leave => { a.hover = NONE; a.cursor = NONE }
+        .Mouse { x, y, click } => {
+            a.hover = NONE; a.cursor = NONE
+            if y < 64.0 {
+                if click && y >= 15.0 && y <= 47.0 && x >= a.w-134.0 && x <= a.w-29.0 { a.act(.Play) }
+                else if click && a.demo && y >= 15.0 && y <= 47.0 && x >= a.w-244.0 && x <= a.w-144.0 { if a.standalone { a.act(.Replay) } else { a.act(.Exit) } }
+            } else if x >= a.edge() && y < a.h-80.0 {
+                if y >= 122.0 && y < 122.0 + 38.0*a.rows().to_f32() {
+                    let i = a.first()+((y-122.0)/38.0).to_u64()
+                    if i < n { a.hover = i; if click { a.pick = i } }
+                } else if click && y >= 78.0 && y < 116.0 && x >= a.w-88.0 && n > a.rows() {
+                    if x > a.w-55.0 { a.pick = if a.first()+a.rows() >= n { 0 } else { a.first()+a.rows() } }
+                    else { a.pick = if a.first() == 0 { (n-1)/a.rows()*a.rows() } else { a.first()-a.rows() } }
+                }
+            } else if y > a.h-215.0 && y < a.h-80.0 {
+                let count = a.report().points.len()
+                if count > 0 { a.cursor = (std.num.clamp((x-34.0)/(a.edge()-68.0),0.0,1.0)*(count-1).to_f32()+0.5).to_u64() }
+            } else if y >= 89.0 && y <= 121.0 && x >= a.edge()-122.0 && x <= a.edge()-32.0 { if click { a.act(.Tilt) } }
+            else if y < a.h-215.0 {
+                for c in cells(a) { if c.hit(x,y) { a.hover = c.index } }
+                if click && a.hover != NONE { a.pick = a.hover }
+            } else if click && a.demo && y >= a.h-80.0 { a.time = END*std.num.clamp((x-32.0)/(a.w-64.0),0.0,1.0) }
+        }
+    }
+}
+fn App.advance(mut a: App, dt: f32) -> bool {
+    let moving = a.demo && !a.paused && a.time < END
+    if moving { a.time = std.num.min(END, a.time+dt) }
+    a.clock += dt
+    let target: f32 = if a.flat { 0.0 } else { 1.0 }
+    let anim = a.tilt != target || a.intro < 1.0
+    a.tilt += std.num.clamp(target-a.tilt,-dt*2.6,dt*2.6)
+    a.intro = std.num.min(1.0,a.intro+dt*1.15)
+    anim || moving || (!a.demo && !a.stale && !a.current.filename.is_empty())
+}
+fn load(path: str) -> Option<Report> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<Report>(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.json.Bad { .. } => .None
+    }
+}
+extern service Materials {
+    fn add(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material";
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Materials } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let demo = args[1] == "demo"
+        let .Some(example) = load("${args[0]}.demo") else { return 3 }
+        let .Some(current) = load(if demo { "${args[0]}.demo" } else { args[0].clone() }) else { return 4 }
+        let render = args.len() >= 3
+        let narrow = args.len() >= 4 && args[3] == "small"
+        let w: f32 = if narrow { 960.0 } else { 1320.0 }
+        let h: f32 = if narrow { 700.0 } else { 850.0 }
+        let a = App { current: move current, example: move example, standalone: demo, render, demo, w, h }
+        let surface: ui.SurfaceMode = if render { .Headless } else { .Standard { unified_toolbar: true, min_w_pt: 960.0, min_h_pt: 700.0 } }
+        let sh = ui.Window.open(w,h,"Room",ui.tokens.Theme.Dark,surface)
+        if !sh.is_open() { return 5 }
+        defer sh.close()
+        if Materials.add(sh.core.host_handle(),1,GLASS,"room_glass") != 1 { std.sys.Stdio.eprintln("Metal material failed"); return 6 }
+        let scene = ui.Scene.open<Msg>(4096,w,h)
+        if render {
+            if args[2] == "check" { return exercise(mut a,mut sh,mut scene) }
+            let movie = args[2] == "movie"
+            let count: u64 = if movie { 510 } else { 1 }
+            let px: buf<u8> = std.buf.new<u8>()
+            let peak: u64 = 0
+            for i in 0..count {
+                a.time = if movie { i.to_f32()/30.0 } else { (std.num.parse_f64(args[2]) ?? 0.0).to_f32() }
+                a.intro = if movie { std.num.min(1.0,a.time*1.15) } else { 1.0 }
+                if args.len() > 3 && args[3] == "flat" { a.tilt = 0.0; a.flat = true }
+                let t = std.perf.now_ns()
+                scene.invalidate()
+                let kind = scene.step_host_with(a,mut sh,draw)
+                peak = std.num.max(peak,std.perf.now_ns()-t)
+                let _ = sh.present_offscreen(mut scene,kind,true)
+                let size = sh.pixel_size().byte_len()
+                if size != px.len() { px = std.buf.filled<u8>(size,0) }
+                let got = { let buf_out: [u8] = std.buf.slice_u8_mut(mut px,0,size); sh.read_pixels(mut buf_out) }
+                if got != size { return 7 }
+                try { std.sys.Stdio.write_out(px.slice(0,size))? } catch { std.sys.IoError { .. } => return 8 }
+            }
+            std.sys.Stdio.eprintln("${px.len()} bytes/frame, max CPU ${peak/1000} us")
+            return 0
+        }
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32,ui.engine.HostEvent { kind:0, mods:0, a:0, b:0, t_ns:0 })
+        let last = std.perf.now_ns()
+        let refreshed = last
+        let animate = true
+        loop {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev,0,32)
+            let open = sh.poll_inputs_with(if animate { 1 } else { 150 },mut into,mut scene,mut a,ui.OutlineText {},draw) { mut app, move msg, move cmds => app.act(msg); move cmds }
+            if !open { return 0 }
+            let now = std.perf.now_ns()
+            let size = scene.vp()
+            a.w = std.num.max(960.0,size.w); a.h = std.num.max(700.0,size.h)
+            if !demo && now-refreshed >= 1_000_000_000 {
+                refreshed = now
+                if load(args[0]) is .Some(data) {
+                    if !a.demo && a.pick < a.current.folders.len() {
+                        let name = a.current.folders[a.pick].name.clone()
+                        a.pick = 0
+                        for j in 0..data.folders.len() { if data.folders[j].name == name { a.pick = j } }
+                    }
+                    a.current = move data; a.stale = false
+                } else { a.stale = true }
+                scene.invalidate()
+            }
+            animate = a.advance(std.num.min(0.1,(now-last).to_f32()/1.0e9))
+            last = now
+            if animate { scene.invalidate() }
+            let kind = scene.step_host_with(a,mut sh,draw)
+            if !(kind is .Idle) { let _ = sh.present(mut scene,kind,scene.wants_frame() || animate) }
+            continue()
+        }
+    }
+}

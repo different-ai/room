@@ -1,0 +1,29 @@
+namespace studio
+
+// Send pointer events through the same retained scene and hit tests as the window.
+fn exercise(mut a: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    a.intro = 1.0
+    let initial = scene.step_host_with(a,mut sh,draw)
+    let _ = sh.present_offscreen(mut scene,initial,true)
+    let start = std.perf.now_ns()
+    let worst: u64 = 0
+    for i in 0..6 {
+        let t = std.perf.now_ns()
+        let xs: [f32;6] = [a.edge()+58.0,a.edge()-72.0,a.w-78.0,a.w-78.0,90.0,a.w-78.0]
+        let ys: [f32;6] = [174.0,102.0,31.0,31.0,a.h-135.0,31.0]
+        let x = xs[i]; let y = ys[i]
+        scene.input_with(mut a,.Down { x,y },draw) { mut app, move msg, move cmds => app.act(msg); move cmds }
+        scene.input_with(mut a,.Up { x,y },draw) { mut app, move msg, move cmds => app.act(msg); move cmds }
+        scene.input_with(mut a,.Move { x,y },draw) { mut app, move msg, move cmds => app.act(msg); move cmds }
+        if i == 0 && a.pick != 1 { return 11 }
+        if i == 1 && !a.flat { return 12 }
+        if i == 2 && (!a.demo || a.paused) { return 13 }
+        if i == 3 && !a.paused { return 14 }
+        if i == 4 && a.cursor == NONE { return 15 }
+        if i == 5 && a.paused { return 16 }
+        let _ = scene.step_host_with(a,mut sh,draw)
+        worst = std.num.max(worst,std.perf.now_ns()-t)
+    }
+    std.sys.Stdio.eprintln("6 inputs: ${(std.perf.now_ns()-start)/1000} us, slowest ${worst/1000} us CPU")
+    0
+}

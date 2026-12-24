@@ -20,6 +20,7 @@ const usage = `Room  /  Storage as code
   room                        Live free space and progress
   room setup [--copy]         Show or copy the one-prompt setup for your agent CLI
   room init [--keep-free "75 GB"]  Create a personal monitor-only config (default: 100 GB)
+  room studio [demo]          Native storage map or sample replay
   room tui                    Interactive dashboard in Terminal; snapshot in captured output
   room timeline [h|d|w|m]     Free space and completed actions over 1h, 24h, 7d or 30d
   room prompt [--copy]        Show or copy a prompt to find space and draft new rules
@@ -197,6 +198,12 @@ try {
       catch { throw new Error("Could not copy. Use room prompt to print the text."); }
       console.log("Prompt copied. Paste it into your agent to draft new rules.");
     }
+  }
+  else if (cmd === "studio") {
+    expect(arg===undefined?1:2);
+    if (arg!==undefined && arg!=="demo") throw new Error("Usage: room studio [demo]");
+    const {studio}=await import("./studio.ts");
+    await studio(arg==="demo");
   }
   else if (cmd === "tui" && process.stdin.isTTY && process.stdout.isTTY) {
     expect(1);

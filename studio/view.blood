@@ -1,0 +1,236 @@
+namespace studio
+const BG: u32 = 0x0d1116
+const PANEL: u32 = 0x12171e
+const LINE: u32 = 0x262e38
+const INK: u32 = 0xf4f5f2
+const DIM: u32 = 0x99a6b6
+const COOL: u32 = 0x82e2bf
+const HOT: u32 = 0xffab79
+const MID: u8 = ui.FACE_MEDIUM
+const BOLD: u8 = ui.FACE_SEMIBOLD
+const MONO: u8 = ui.FACE_MONO
+fn box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: u32, radius: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at:ui.Rect.new(x,y,w,h), radius, fill:ui.Color.from_rgb(c,1.0) })
+}
+fn label(mut v: ui.View<Msg>, s: str, x: f32, y: f32, size: f32, c: u32, face: u8) {
+    let _ = v.paint_text(s,ui.PaintText { at:ui.Rect.new(x,y,1200.0,size*1.5),font:ui.Font.sized(size,face),color:ui.Color.from_rgb(c,1.0) })
+}
+fn width(mut v: ui.View<Msg>, s: str, size: f32, face: u8) -> f32 { v.measure_text(s,ui.Font.sized(size,face)) }
+fn right(mut v: ui.View<Msg>, s: str, x: f32, y: f32, size: f32, c: u32, face: u8) {
+    let dx = width(mut v,s,size,face); label(mut v,s,x-dx,y,size,c,face)
+}
+fn fit(mut v: ui.View<Msg>, s: str, w: f32, size: f32, face: u8) -> str {
+    if width(mut v,s,size,face) <= w { return s.clone() }
+    let n = std.num.min(s.len(),(w*0.5).to_u64())
+    while n > 0 { n = s.floor_char_boundary(n-1); if width(mut v,s[0..n],size,face)+16.0 <= w { break } }
+    "${s[0..n]}…"
+}
+fn wrap(mut v: ui.View<Msg>, s: str, x: f32, y: f32, w: f32, limit: u64) {
+    let line = ""; let row: u64 = 0
+    for word in s.split(" ") {
+        if !line.is_empty() && width(mut v,"$line $word",13.0,MID) > w {
+            if row+1 >= limit { label(mut v,"$line…",x,y+18.0*row.to_f32(),13.0,DIM,MID); return }
+            label(mut v,line,x,y+18.0*row.to_f32(),13.0,DIM,MID); row += 1; line = ""
+        }
+        if !line.is_empty() { line.push(" ") }; line.push(word)
+    }
+    label(mut v,fit(mut v,line,w,13.0,MID),x,y+18.0*row.to_f32(),13.0,DIM,MID)
+}
+fn number(mb: u64) -> str {
+    let n = (mb+5)/10; let dec = n%100
+    if dec == 0 { "${n/100}" } else if dec < 10 { "${n/100}.0$dec" } else if dec%10 == 0 { "${n/100}.${dec/10}" } else { "${n/100}.$dec" }
+}
+fn amount(mb: u64) -> str { if mb < 1000 { "$mb MB" } else { "${number(mb)} GB" } }
+fn button(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, primary: bool) {
+    box(mut v,x,y,w,32.0,if primary { INK } else { LINE },9.0)
+    let dx = (w-width(mut v,text,13.0,BOLD))*0.5
+    label(mut v,text,x+dx,y+8.0,13.0,if primary { BG } else { INK },BOLD)
+}
+fn draw(a: App, mut v: ui.View<Msg>) {
+    v.key(.Escape,ui.Mods {},.Exit); v.key(.Space,ui.Mods {},.Play); v.key(.Down,ui.Mods {},.Next); v.key(.Up,ui.Mods {},.Prev)
+    v.key(.Char { ch:'r' },ui.Mods {},.Replay); v.key(.Char { ch:'m' },ui.Mods {},.Tilt)
+    v.stack("room",ui.Box { w:.Fill,h:.Fill,style:v.style(ui.Style { bg:.Some(ui.Color.from_rgb(BG,1.0)) }) }) { mut v =>
+        header(a,mut v); landscape(a,mut v); sidebar(a,mut v); chart(a,mut v); dock(a,mut v)
+    }
+    v.on_input() { move e => match e.kind {
+        .Down { button:.Left, .. } => .Take
+        .Move => .Send(.Mouse { x:e.x,y:e.y,click:false })
+        .Up { button:.Left } => .Send(.Mouse { x:e.x,y:e.y,click:true })
+        .Leave | .Cancel => .Send(.Leave)
+        _ => .Pass
+    } }
+}
+fn header(a: App, mut v: ui.View<Msg>) {
+    let x: f32 = if a.render { 34.0 } else { 92.0 }
+    cube(mut v,Cell { index:0,x:x+12.0,y:38.0,w:13.0,h:6.8,z:12.0,light:1.0 },COOL)
+    label(mut v,"Room",x+36.0,17.0,23.0,INK,BOLD)
+    label(mut v,"/",x+117.0,22.0,15.0,DIM,MID)
+    label(mut v,if a.demo { "Example Mac" } else { "This Mac" },x+139.0,22.0,15.0,DIM,MID)
+    if a.demo {
+        label(mut v,"DEMO",x+246.0,25.0,11.0,HOT,MONO)
+        button(mut v,if a.standalone { "Restart" } else { "Back to live" },a.w-244.0,15.0,100.0,false)
+    }
+    button(mut v,if !a.demo { "Play demo" } else if a.time >= END { "Replay" } else if a.paused { "Resume" } else { "Pause" },a.w-134.0,15.0,105.0,true)
+    box(mut v,0.0,62.0,a.w,1.0,LINE,0.0)
+}
+fn landscape(a: App, mut v: ui.View<Msg>) {
+    let r = a.report(); let free = a.free(); let goal = r.goal
+    let text = number(free)
+    label(mut v,text,32.0,82.0,54.0,INK,MID)
+    let dx = width(mut v,text,54.0,MID)+44.0
+    label(mut v,"GB free",dx,112.0,21.0,DIM,MID)
+    let gap = goal.saturating_sub(free)
+    let status = if gap == 0 { "Goal reached" } else { "${amount(gap)} to go" }
+    let reserve = if r.held > 0 { "   ·   ${amount(r.held)} reserved" } else { "" }
+    label(mut v,"$status   /   ${amount(goal)} goal$reserve",35.0,151.0,14.0,if gap == 0 { COOL } else { DIM },MID)
+    if dx+268.0 < a.edge()-130.0 {
+        for i in 0..100 { box(mut v,dx+103.0+(i%20).to_f32()*7.0,100.0+(4-i/20).to_f32()*7.0,5.0,5.0,if i*goal < 100*free { COOL } else { LINE },1.2) }
+    }
+    button(mut v,if a.flat { "3D view" } else { "Flat view" },a.edge()-122.0,89.0,90.0,false)
+    let blocks = cells(a)
+    if blocks.is_empty() { label(mut v,"Waiting for folder measurements",34.0,245.0,18.0,DIM,MID) }
+    for c in blocks { cube(mut v,c,tint(c.index,a.used(c.index)>r.folders[c.index].limit)) }
+    if a.demo && a.time > 3.0 && a.time < 13.0 {
+        let ax = a.edge()*0.5; let ay = 195.0+(a.h-425.0)*0.50
+        let bx = a.edge()-104.0; let by: f32 = 198.0
+        let t = a.time-3.0
+        for j in 0..38 {
+            let u = j.to_f32()/38.0
+            box(mut v,ax+(bx-ax)*u,ay-85.0+(by-ay+85.0)*u-63.0*std.f32.sin(u*3.14159),3.0,3.0,0x495459,1.5)
+        }
+        for j in 0..9 {
+            let u = smooth((t-j.to_f32()*0.42)/2.5)
+            if u == 0.0 { continue }
+            let dx = (j%3).to_f32()-1.0; let dy = (j/3).to_f32()-1.0
+            let x = ax+(bx-ax)*u+(dx-dy)*11.0*u
+            let y = ay-85.0+(by-ay+85.0)*u-63.0*std.f32.sin(u*3.14159)+(dx+dy)*5.8*u
+            cube(mut v,Cell { index:0,x,y,w:10.4,h:5.4,z:12.0,light:1.0 },if t>6.0 { COOL } else { HOT })
+        }
+        label(mut v,"iCloud",bx-21.0,by+24.0,13.0,DIM,MID)
+    }
+    let i = if a.hover < r.folders.len() { a.hover } else { a.pick }
+    if i < r.folders.len() {
+        let f = r.folders[i]; let y = a.h-256.0
+        box(mut v,35.0,y+6.0,8.0,8.0,if f.known { tint(i,a.used(i)>f.limit) } else { DIM },2.0)
+        let caption = if f.known { "${f.name}   ·   ${amount(a.used(i))}" } else { "${f.name}   ·   Unknown" }
+        label(mut v,fit(mut v,caption,a.edge()-315.0,14.0,BOLD),52.0,y,14.0,INK,BOLD)
+        right(mut v,if a.flat { "Area = folder size" } else { "Area = size     Height = budget use" },a.edge()-33.0,y+1.0,12.0,DIM,MID)
+    }
+}
+fn sidebar(a: App, mut v: ui.View<Msg>) {
+    let r = a.report(); let x = a.edge()+24.0; let w = a.w-x-24.0; let n = r.folders.len()
+    box(mut v,a.edge(),63.0,w+48.0,a.h-143.0,PANEL,0.0)
+    box(mut v,a.edge(),63.0,1.0,a.h-143.0,LINE,0.0)
+    let over: u64 = 0
+    for i in 0..n { if a.used(i) > r.folders[i].limit { over += 1 } }
+    label(mut v,"Folders",x,86.0,18.0,INK,BOLD)
+    label(mut v,"$over over budget",x+80.0,91.0,12.0,if over>0 { HOT } else { DIM },MID)
+    if n > a.rows() { right(mut v,"‹     ›",x+w,80.0,24.0,DIM,MID) }
+    for i in a.first()..std.num.min(n,a.first()+a.rows()) {
+        let f = r.folders[i]; let y = 122.0+38.0*(i-a.first()).to_f32(); let used = a.used(i)
+        let c = if f.known { tint(i,used>f.limit) } else { DIM }
+        if i == a.pick || i == a.hover { box(mut v,x-11.0,y,w+22.0,36.0,if i == a.pick { 0x273039 } else { 0x1c242e },8.0) }
+        box(mut v,x,y+14.0,8.0,8.0,c,2.5)
+        label(mut v,fit(mut v,f.name,w-107.0,14.0,MID),x+18.0,y+9.0,14.0,INK,MID)
+        right(mut v,if f.known { amount(used) } else { "Unknown" },x+w,y+10.0,13.0,if used>f.limit { HOT } else { DIM },MONO)
+    }
+    let y = a.h-324.0
+    box(mut v,x,y,w,1.0,LINE,0.0)
+    if a.demo && a.pick == 0 { story(a,mut v,x,y,w); return }
+    if a.pick >= n { label(mut v,"No folder budgets yet",x,y+20.0,16.0,DIM,MID); return }
+    let f = r.folders[a.pick]; let used = a.used(a.pick)
+    label(mut v,fit(mut v,f.name,w,19.0,BOLD),x,y+19.0,19.0,INK,BOLD)
+    let legend = if f.known { "${amount(used)} used   /   ${amount(f.limit)} budget" } else { "Size unavailable" }
+    label(mut v,legend,x,y+50.0,13.0,DIM,MID)
+    box(mut v,x,y+79.0,w,5.0,LINE,2.5)
+    let scale = w/std.num.max(1.0,std.num.max(used,f.limit).to_f32())
+    if f.known {
+        box(mut v,x,y+79.0,scale*std.num.min(used,f.limit).to_f32(),5.0,COOL,2.5)
+        if used > f.limit { box(mut v,x+scale*f.limit.to_f32()+2.0,y+79.0,scale*(used-f.limit).to_f32()-2.0,5.0,HOT,2.5) }
+    }
+    label(mut v,fit(mut v,f.rule,w,14.0,BOLD),x,y+102.0,14.0,INK,BOLD)
+    wrap(mut v,f.detail,x,y+126.0,w,5)
+    label(mut v,f.stamp,x,y+217.0,11.0,DIM,MONO)
+}
+fn chart(a: App, mut v: ui.View<Msg>) {
+    let r = a.report(); let y = a.h-215.0; let w = a.edge()-68.0; let n = r.points.len()
+    box(mut v,34.0,y,w,1.0,LINE,0.0)
+    if n == 0 { return }
+    let lo = r.goal; let hi = r.goal
+    for p in r.points {
+        if p.known { lo = std.num.min(lo,p.value); hi = std.num.max(hi,p.value) }
+
+    }
+    let span = std.num.max(1000,hi-lo).to_f32()
+    let dy = 49.0/span; let step = w/n.to_f32(); let bottom = y+99.0
+    let goal_y = bottom-(r.goal-lo).to_f32()*dy
+
+    for i in 0..n {
+        let p = r.points[i]; let x = 34.0+i.to_f32()*step
+        let value = if i+1 == n { a.free() } else { p.value }
+        if p.known {
+            let top = bottom-value.saturating_sub(lo).to_f32()*dy
+            box(mut v,x,top,step+0.2,bottom-top+5.0,0x18352f,0.0)
+            box(mut v,x,top,step+0.2,2.0,COOL,0.6)
+        }
+        if !p.event.is_empty() || (a.finished() && i+1 == n) { box(mut v,x, y+105.0,4.0,4.0,HOT,2.0) }
+    }
+    for j in 0..(w/8.0).to_u64() { box(mut v,34.0+j.to_f32()*8.0,goal_y,4.0,1.0,0x9e785b,0.0) }
+    if a.cursor < n {
+        let p = r.points[a.cursor]; let x = 34.0+a.cursor.to_f32()*step
+        box(mut v,x,y+42.0,1.0,66.0,INK,0.0)
+        let val = if a.cursor+1 == n { amount(a.free()) } else if p.known { amount(p.value) } else { "No reading" }
+        let event = if a.finished() && a.cursor+1 == n { "Movies · archived 6 GB" } else { p.event.clone() }
+        label(mut v,fit(mut v,"${p.label}    $val    $event",w,14.0,MID),34.0,y+14.0,14.0,INK,MID)
+    } else {
+        label(mut v,"Free space",34.0,y+14.0,15.0,INK,BOLD)
+        label(mut v,"7 days",127.0,y+16.0,13.0,DIM,MID)
+        right(mut v,"– –   Goal      •   Room actions",34.0+w,y+16.0,12.0,HOT,MID)
+    }
+    label(mut v,"7d ago",34.0,y+114.0,11.0,DIM,MONO)
+    right(mut v,"Now",34.0+w,y+114.0,11.0,DIM,MONO)
+}
+fn App.stage(a: App) -> u64 { if a.time < 3.0 { 0 } else if a.time < 9.0 { 1 } else if a.time < 13.0 { 2 } else { 3 } }
+fn story(a: App, mut v: ui.View<Msg>, x: f32, y: f32, w: f32) {
+    let stage = a.stage()
+    let titles: [str;4] = ["Check the rules", "Copy to iCloud", "Verify the copy", "Measure again"]
+    let copy: [str;4] = ["This recording is over 30 days old. It’s closed and unpinned. Room skips the active build.",
+        "There’s room in iCloud with 10 GB to spare. The original stays on this Mac during upload.",
+        "Room compares checksums and waits for iCloud to confirm the upload. Only then can the local copy go.",
+        "The disk now reads 100 GB free. Room stops, even with two folders over budget. The recording can be restored."]
+    for j in 0..4 { box(mut v,x+j.to_f32()*w/4.0,y+24.0,w/4.0-5.0,3.0,if j<=stage { COOL } else { LINE },1.5) }
+    label(mut v,"0${stage+1}   /   04",x,y+47.0,12.0,COOL,MONO)
+    label(mut v,titles[stage],x,y+72.0,23.0,INK,BOLD)
+    wrap(mut v,copy[stage],x,y+112.0,w,5)
+    label(mut v,"Example only  ·  No files changed",x,y+208.0,12.0,DIM,MID)
+}
+fn dock(a: App, mut v: ui.View<Msg>) {
+    let r = a.report(); let y = a.h-80.0
+    box(mut v,0.0,y,a.w,80.0,0x151d24,0.0)
+    box(mut v,0.0,y,a.w,1.0,LINE,0.0)
+    let live = !a.demo && !a.stale && !r.filename.is_empty()
+    let status = if a.demo { let stages: [str;4] = ["Checking","Uploading","Verifying","Goal reached"]; stages[a.stage()].clone() } else if a.stale { "Offline" } else { r.state.clone() }
+    let active = live || (a.demo && a.stage() == 1)
+    let color = if !a.demo && (a.stale || r.state == "Blocked" || r.state == "Stopped") { HOT } else { COOL }
+    box(mut v,34.0,y+35.0,9.0,9.0,color,4.5)
+    label(mut v,fit(mut v,status,123.0,15.0,BOLD),54.0,y+29.0,15.0,INK,BOLD)
+    box(mut v,181.0,y+21.0,1.0,38.0,LINE,0.0)
+    let available = a.w-(if active && a.w > 1080.0 { 680.0 } else { 540.0 })
+    let file = if a.demo { "Studio tour.mov   ·   6 GB" } else if live { r.filename.clone() } else if a.stale { "Showing last reading" } else { "No transfer in progress" }
+    let route = if a.demo { "Movies   →   iCloud Drive/Room/Movies" } else if live { r.route.clone() } else if a.stale { "Waiting for a fresh report" } else { r.note.clone() }
+    let proof = if a.demo { if a.finished() { "1 / 1 verified   ·   6 GB released" } else { "0 / 1 verified   ·   0 GB released" } } else if a.stale { "" } else { r.proof.clone() }
+    label(mut v,fit(mut v,file,available,15.0,BOLD),206.0,y+17.0,15.0,INK,BOLD)
+    label(mut v,fit(mut v,route,available,13.0,MID),206.0,y+42.0,13.0,DIM,MID)
+    right(mut v,proof,a.w-33.0,y+20.0,14.0,COOL,MID)
+    let extra = if a.demo { "${a.time.to_u64()} s   /   17 s" } else if live { fit(mut v,r.note,300.0,12.0,MID) } else { "" }
+    right(mut v,extra,a.w-33.0,y+43.0,12.0,DIM,MID)
+    if active && a.w > 1080.0 {
+        let t = if a.demo { a.time } else { a.clock }
+        for i in 0..13 {
+            let phase = t*0.85-i.to_f32()/13.0
+            box(mut v,a.w-445.0+i.to_f32()*9.0,y+37.0,5.0,5.0,if phase-std.f32.floor(phase)<0.28 { COOL } else { 0x34454b },2.5)
+        }
+    }
+    if a.demo { box(mut v,32.0,y,(a.w-64.0)*a.time/END,2.0,COOL,1.0) }
+}

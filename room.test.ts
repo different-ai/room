@@ -681,3 +681,29 @@ test("a budget measures only its own folders and duplicate allocations fail clos
   assert.throws(() => plan(config(true)), /Overlapping/);
   assert.throws(() => Local.folders(root, "../*"), /bounded/);
 });
+
+import { week, live as studioLive } from "./studio.ts";
+
+test("Studio keeps absent readings blank and never credits a receipt to disk free",()=>{
+  const now=10*day;
+  const points=week({points:[{at:now-4*hour,free:8e9}],actions:[
+    {at:now-2*hour,type:"archive",bytes:5e9,source:"Movies",count:1},
+    {at:now-2*hour,type:"restore",bytes:2e9,source:"Downloads",count:1},
+  ]},now,7e9);
+  assert.deepEqual(points.filter(p=>p.known).map(p=>p.value),[8000,7000]);
+  const receipt=points.find(p=>p.event)!;
+  assert.equal(receipt.known,false);
+  assert.match(receipt.event,/archived 5.00 GB.*restored 2.00 GB/);
+});
+
+test("Studio suppresses stale transfer identity and distinguishes forecasts from the goal",()=>{
+  const data=studioLive({active:true,mode:"target",free:80e9,target:100e9,reserved:2e9,gap:22e9,
+    budgets:[],recoverable:3e9,latest:{outcome:"blocked",note:"Interrupted",current:"old.mov",
+      transfer:{id:"old",bytes:3e9},completed:0}} as State,{points:[],actions:[]});
+  assert.equal(data.goal,102000);
+  assert.equal(data.free,80000);
+  assert.equal(data.filename,"");
+  assert.equal(data.route,"");
+  assert.match(data.proof,/estimate: up to 3.00 GB/);
+  assert.ok(data.folders.every(f=>!f.known));
+});
