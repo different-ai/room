@@ -1,0 +1,73 @@
+/// `room test`: the real engine and the real iCloud, on files Room makes up. It runs in a temporary
+/// home folder, so it never reads or moves anything of yours, and it cleans up after itself.
+namespace room
+
+fn write_old(path: str, megabytes: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail Stop { why: "no randomness" } }
+    let b = std.bytes.Bytes.with_capacity(megabytes << 20)
+    // Hash output does not compress, so the size on disk is honest.
+    let block = std.crypto.sha256(seed)
+    while b.len() < megabytes << 20 { block = std.crypto.sha256(block); b.push_bytes(block) }
+    try { std.sys.Fs.write_atomic(path, b)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot write a test file" } }
+}
+fn age(path: str) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { Stop } {
+    if info(path)?.kind == .Folder { for n in names(path)? { age("$path/$n")? } }
+    let t = std.sys.FileTime.At { value: std.time.Timestamp { ns: now() - 60 * DAY } }
+    try { std.sys.Fs.set_times(path, t, t)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot age a test file" } }
+}
+fn folder(path: str) needs { std.sys.Fs } fails { Stop } { try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot create a test folder" } } }
+fn expect(ok: bool, what: str) fails { Stop } { if !ok { fail Stop { why: "test failed: $what" } } }
+
+fn trial(real: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
+    let id = new_id()?
+    let base = "${temp_root(real)?}/room-test-$id"
+    let h = Home { user: base.clone(), state: "$base/state", cloud: "${real.cloud}/Room Test $id" }
+    folder(h.state)?
+    folder(h.cloud)?
+    let why = try { both_ways(h)?; "" } catch { Stop { why } => why }
+    // Both folders were created above, by this run, under a random name.
+    try { std.sys.Fs.remove_tree(h.cloud)?; std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Could not clean up $path") }
+    if !why.is_empty() { fail Stop { why } }
+}
+fn both_ways(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
+    let video = "${h.user}/Downloads/room test – é.mov"
+    let project = "${h.user}/Music/Ableton/Live Recordings/2026-01-02 030405 Temp Project"
+    folder("${h.user}/Downloads")?
+    folder("$project/Samples")?
+    folder("$project/Ableton Project Info")?
+    write_old(video, 24)?
+    write_old("$project/Samples/take \"1\" ü.wav", 56)?
+    write_old("$project/Ableton Project Info/Project.cfg", 1)?
+    age("${h.user}/Downloads")?
+    age(project)?
+    let before = sha256(video)?
+    let whole = tree_hash(project, walk_plain(project)?)?
+    age("${h.user}/Downloads")?
+    age(project)?
+    // A goal no disk can meet keeps both rules awake.
+    save_config(h, Config { keepFree: "9000 TB", folders: [], rules: [Rule { id: "downloads", mode: "automatic", hours: 720 }, Rule { id: "ableton", mode: "automatic", hours: 720 }] })?
+
+    let t0 = now()
+    run(h)?
+    let said = latest(h)
+    expect(said.done == 2, "both items reach iCloud (${said.note})")?
+    expect(!there(video)? && !there(project)?, "the originals leave this Mac")?
+    let sent = moves(h)
+    expect(sent.len() == 2 && sent.all({ m => m.state == "released" }), "the journal records both")?
+    for m in sent { let p = "${cloud_of(h, m.folder)}/${m.name}"; expect(cloud_only(p) && info(p)?.blocks == 0, "the cloud copy uses no disk space")? }
+    std.sys.Stdio.eprintln("  → iCloud     a video and a whole project, verified and off this disk   ${seconds(now() - t0)}")
+
+    let t1 = now()
+    for m in sent { let _ = restore(h, m.id)? }
+    expect(sha256(video)? == before, "the video comes back identical")?
+    expect(tree_hash(project, walk_plain(project)?)? == whole, "every file in the project comes back identical")?
+    expect(moves(h).all({ m => m.state == "restored" }), "the journal records the return")?
+    std.sys.Stdio.eprintln("  ← this Mac   both back, byte for byte                                 ${seconds(now() - t1)}")
+
+    age("${h.user}/Downloads")?
+    age(project)?
+    run(h)?
+    expect(latest(h).done == 0 && there(video)? && there(project)?, "what you bring back stays")?
+    std.sys.Stdio.eprintln("  ● pinned     Room leaves them alone from now on")
+}
+fn seconds(ns: i64) -> str { let t = (ns + 50_000_000) / 100_000_000; "${t / 10}.${t % 10} s" }

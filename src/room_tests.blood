@@ -1,0 +1,204 @@
+/// Tests run on throwaway folders and never on yours. `room test` covers the real iCloud.
+namespace room
+
+fn write(path: str, text: str) needs { std.sys.Fs } fails { Stop } { save(path, text)? }
+/// A Mac in a temporary folder: Downloads, state and a stand-in for iCloud Drive.
+fn stage_home(base: str) -> Home needs { std.sys.Fs } fails { Stop } {
+    let root = try { std.sys.Fs.resolve(base)? } catch { std.sys.IoError { .. } => fail Stop { why: "no test folder" } }
+    let h = Home { user: "$root/home", state: "$root/state", cloud: "$root/cloud" }
+    for d in ["${h.user}/Downloads", h.state.clone(), h.cloud.clone()] { folder(d)? }
+    h
+}
+const GOLDEN: str = "50ecd1f96a6f1e45714a98c4d12d153e05f6383501aa30c0131504b29c08d69f"
+
+test "sizes read the way people write them" {
+    assert parse_size("100 GB")? == 100_000_000_000
+    assert parse_size("1.5 TB")? == 1_500_000_000_000
+    for bad in ["100", "100GB", "-1 GB", "0 GB", "ten GB", "1 PB"] { assert (parse_size(bad) ?? 7) == 7 }
+    assert size(94_000_000_000) == "94 GB" && size(27_640_000_000) == "27.6 GB" && size(405_000_000) == "405 MB"
+}
+test "patterns match whole names" {
+    assert matches("clip.cap", "*.cap") && matches("account-12", "account-*") && matches("abc", "a*c") && matches("a", "a")
+    assert !matches("clip.cap.txt", "*.cap") && !matches("ac", "a*b*c") && !matches("aba", "ab*ba")
+}
+test "only old numbered logs and numbered frames qualify" {
+    for ok in ["main.log.1", "main.log.old.2", "main.log.12.gz"] { assert rotated(ok) }
+    for no in ["main.log", "main.log.0", "main.log.old", "main.1", "log.1", "main.log.1x"] { assert !rotated(no) }
+    assert frame("frame_00012.png") && frame("A123.JPG") && !frame("frame_12.png") && !frame("photo.png") && !frame("001.txt")
+}
+test "cloud and photo folders are never entered" {
+    for p in ["/Users/a/Library/Mobile Documents/x", "/Users/a/Dropbox", "/Users/a/x/Screen Studio Projects", "/Users/a/Pictures/Photos Library.photoslibrary"] { assert provider(p) }
+    assert !provider("/Users/a/Library/Caches")
+}
+test "a rule can never go below its age floor, and a broken file stops Room" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let ok = "{\"keepFree\":\"100 GB\",\"folders\":[],\"rules\":[{\"id\":\"temp\",\"mode\":\"automatic\",\"hours\":72}]}"
+        write(config_path(h), ok)?
+        assert read_config(h)?.automatic("temp").is_some()
+        for bad in [ok.replace("72", "71"), ok.replace("temp", "everything"), ok.replace("automatic", "always"), ok.replace("100 GB", "lots"), "{", ""] {
+            write(config_path(h), bad)?
+            let refused = try { let _ = read_config(h)?; false } catch { Stop { .. } => true }
+            assert refused
+        }
+        write(config_path(h), ok)?
+        set_rule(h, "temp", false)?
+        assert read_config(h)?.automatic("temp").is_none() && read_config(h)?.rule("temp").is_some()
+    }
+}
+test "the journal keeps the latest state and survives a torn line" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let old = "{\"at\":\"2026-12-17T21:37:48Z\",\"id\":\"a\",\"event\":\"moved\",\"name\":\"clip.mov\",\"bytes\":5,\"hash\":\"x\"}\n"
+        write(h.file("events.jsonl"), "$old{\"at\":\"2026-12-18T00:00:00Z\",\"id\":\"a\",\"event\":\"released\",\"name\":\"clip.mov\",\"bytes\":5,\"hash\":\"x\"}\n{\"id\":\"b\",\"name\":\"../../etc\",\"at\":\"\",\"event\":\"moved\",\"bytes\":1}\n{\"at\":\"2026")?
+        let m = moves(h)
+        assert m.len() == 1 && m[0].state == "released" && m[0].folder == "Downloads" && m[0].away()
+    }
+}
+test "Downloads offers only old, private, unpinned, unmarked videos" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let d = "${h.user}/Downloads"
+        for n in ["old.mov", "pinned.mov", "linked.mov", "shared.mov", "tagged.mp4", "conflict.mov", ".hidden.mov", "notes.txt", "open.mov"] { write_old("$d/$n", 1)? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$d/linked.mov"), std.path.OsPath.from_str("${h.user}/second"))?
+        clone_file("$d/shared.mov", "${h.user}/copy")?
+        let _ = tool("/usr/bin/xattr", ["-w", "com.apple.metadata:_kMDItemUserTags", "x", "$d/tagged.mp4"], 5)?
+        folder("${h.cloud}/Room/Downloads")?
+        write("${h.cloud}/Room/Downloads/conflict.mov", "x")?
+        set_pin(h, "Downloads", "pinned.mov", true)?
+        age(d)?
+        write_old("$d/new.mov", 1)?
+        let q = Queue { items: [], conflicts: 0, problems: [] }
+        candidates(h, Rule { id: "downloads", mode: "automatic", hours: 720 }, pins(h)?, mut q)?
+        let found = [i.name.clone() for i in q.items]
+        found.sort()
+        assert std.text.join(found, ",") == "old.mov,open.mov"
+        assert q.conflicts == 1
+        // Without iCloud behind it, sending must refuse and leave the file exactly where it was.
+        let before = info("$d/old.mov")?
+        let n = Now { id: "x" }
+        let refused = try { let _ = send(h, "$d/old.mov", "Downloads", before.identity(), mut n)?; false } catch { Stop { .. } => true }
+        assert refused && info("$d/old.mov")? == before
+    }
+}
+test "cleanup removes exactly what it checked, and puts back anything that changed" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let job = "${h.user}/job"
+        folder("$job/a")?
+        write_old("$job/a/one.log", 1)?
+        write_old("$job/two.tmp", 1)?
+        age(job)?
+        let cutoff = now() - 72 * HOUR
+        // Scratch folders also count metadata changes as use, so even back-dated files are recent.
+        assert why_not(h, job, cutoff, .Temp) == "recent"
+        let later = now() + HOUR
+        let whole = walk(h, job, later, .Temp, [])?
+        assert whole.parts.len() == 4 && whole.private == 2 << 20
+        // One unknown file protects the whole folder.
+        write_old("$job/a/thesis.docx", 1)?
+        age(job)?
+        assert why_not(h, job, later, .Temp) == "unrecognized contents"
+        unlink("$job/a/thesis.docx")?
+        age(job)?
+        assert why_not(h, job, cutoff, .Cache) == ""
+        write("$job/a/fresh.log", "x")?
+        assert why_not(h, job, cutoff, .Cache) == "recent"
+        unlink("$job/a/fresh.log")?
+        folder("$job/a/.git")?
+        age(job)?
+        assert why_not(h, job, cutoff, .Cache) == "protected"
+        let _ = std.sys.FsSys.rmdir("$job/a/.git")?
+        age(job)?
+        // A file that appears after the listing stays, and so does everything above it.
+        let listed = walk_plain(job)?
+        write("$job/a/late.log", "new")?
+        let stopped = try { remove_listed(job, listed)?; false } catch { Stop { .. } => true }
+        assert stopped && there("$job/a/late.log")?
+        unlink("$job/a/late.log")?
+        remove_listed(job, walk_plain(job)?)?
+        assert !there(job)?
+    }
+}
+fn why_not(h: Home, top: str, cutoff: i64, care: Care) -> str needs { std.sys.Fs, std.sys.FsSys, Darwin } { try { let _ = walk(h, top, cutoff, care, [])?; "" } catch { Stop { why } => why } }
+test "project fingerprints match the ones earlier versions wrote" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let p = "${h.user}/Project"
+        folder("$p/Samples")?
+        write("$p/Samples/täke \"1\".wav", "sound")?
+        write("$p/a.txt", "text")?
+        write("$p/z😀.bin", "")?
+        assert tree_hash(p, walk_plain(p)?)? == GOLDEN
+    }
+}
+test "folders fill the floor in proportion and never overlap" {
+    let sizes: [f32; 6] = [47.0, 38.0, 33.0, 19.0, 8.0, 0.5]
+    let plan = floor_plan(sizes, LOT)
+    for i in 0..6 {
+        let r = plan[i]
+        assert std.f32.abs(r.w * r.h - sizes[i] / 145.5 * LOT.w * LOT.h) < 0.01
+        assert r.x >= LOT.x - 0.001 && r.y >= LOT.y - 0.001 && r.x + r.w <= LOT.x + LOT.w + 0.001 && r.y + r.h <= LOT.y + LOT.h + 0.001
+        for j in 0..i { let q = plan[j]; assert r.x + r.w <= q.x + 0.001 || q.x + q.w <= r.x + 0.001 || r.y + r.h <= q.y + 0.001 || q.y + q.h <= r.y + 0.001 }
+    }
+}
+test "a block rises above the line only when its folder is over budget" {
+    assert stand(9.99, 10.0) < RAIL && stand(10.0, 10.0) < RAIL && stand(10.1, 10.0) > RAIL && stand(40.0, 10.0) > stand(30.0, 10.0)
+}
+fn sample_app() -> App { App { real: example(), sample: example(), demo: false, only: false, w: 1320.0, h: 850.0, intro: 1.0, free: 94.0e9 } }
+test "pointing at a block picks the folder it stands for" {
+    let a = sample_app()
+    let cam = a.camera()
+    let hits: u64 = 0
+    for b in a.blocks() {
+        let (x, y) = cam.project(b.x + b.w * 0.5, b.h, b.z + b.d * 0.5)
+        if cam.pick(a.blocks(), x, y) == Option.Some(b.folder) { hits += 1 }
+    }
+    assert hits >= 7
+    let (x, y) = cam.project(13.0, 0.0, 4.0)
+    assert cam.pick(a.blocks(), x, y).is_none()
+}
+test "clicks do what their labels say" {
+    let a = sample_app()
+    a.real.moves.push(Moved { id: "m1", name: "clip.mov", folder: "Downloads", bytes: 5, hash: "", state: "released", at: 0 })
+    a.real.rules.push(Rule { id: "temp", mode: "automatic", hours: 72 })
+    click(mut a, .Pick(3)); assert a.pick == 3
+    click(mut a, .Pause); assert a.tasks.len() == 1 && a.tasks[0] is .Pause(1)
+    click(mut a, .Show(.Rules)); click(mut a, .Switch(0)); assert a.tasks[1] is .Switch { on: false, .. }
+    click(mut a, .Show(.Moves)); click(mut a, .Bring(0))
+    assert a.tasks[2] is .Bring { .. } && a.waiting == "m1"
+    // A second restore cannot start while the first is running.
+    assert !a.zones().any({ z => z.act is .Bring(_) })
+    click(mut a, .Restart); assert a.demo && a.tab == .Space
+    click(mut a, .Play); assert a.hold
+    click(mut a, .Leave); assert !a.demo
+}
+fn click(mut a: App, act: Act) needs { std.test.Asserts } {
+    let at: Option<ui.Rect> = .None
+    for z in a.zones() { if z.act == act { at = .Some(z.at) } }
+    let .Some(r) = at else { assert false; return }
+    a.act(.Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+    a.act(.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+}
+test "the example frees space only after the copy is checked, and again gives it up on the way back" {
+    let a = sample_app()
+    a.demo = true
+    for (t, free) in [(0.0f32, 94.0f32), (8.0, 94.0), (11.5, 94.0), (14.0, 100.0), (18.9, 100.0), (22.0, 94.0)] { a.time = t; assert std.f32.abs(a.free_now() / 1.0e9 - free) < 0.01 }
+}
+test "nothing flies through a quiet room" {
+    let a = sample_app()
+    assert !a.blocks().any({ b => b.kind == 1 })
+    a.real.now.name = "clip.mov"
+    a.real.now.stage = "Uploading"
+    assert a.blocks().any({ b => b.kind == 1 })
+}

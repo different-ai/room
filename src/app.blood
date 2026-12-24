@@ -1,0 +1,182 @@
+/// What the window knows and how it reacts. No drawing here, and no file access.
+namespace room
+
+@derive(Copy, Eq) enum Tab { Space, Moves, Rules }
+@derive(Copy, Eq) enum Act { Show(Tab), Play, Restart, Leave, Pause, Pick(u64), Bring(u64), Switch(u64) }
+@derive(Copy, Eq) enum Msg { Move { x: f32, y: f32 }, Down { x: f32, y: f32 }, Up { x: f32, y: f32 }, Away, Wheel(f32), Step(i64), Do(Act) }
+/// Work the window hands to the background. It never edits a file itself.
+enum Task { Bring { id: str }, Pause(u64), Switch { id: str, on: bool } }
+
+struct Folder { name: str, used: u64, limit: u64, known: bool, note: str, problem: str }
+struct Facts {
+    free: u64 = 0, goal: u64 = 100_000_000_000, folders: Vec<Folder> = [], now: Now = Now {}, moves: Vec<Moved> = []
+    points: Vec<Point> = [], marks: Vec<Mark> = [], rules: Vec<Rule> = [], reports: Vec<Report> = [], paused: u64 = 0, on: bool = false, older: bool = false, trouble: str = "", at: i64 = 0
+}
+struct Zone { at: ui.Rect, act: Act, label: str = "" }
+
+const END: f32 = 24.0
+struct App {
+    real: Facts, sample: Facts, demo: bool, only: bool, w: f32, h: f32
+    tab: Tab = .Space, pick: u64 = 0, mx: f32 = -1.0, my: f32 = -1.0, scroll: f32 = 0.0
+    time: f32 = 0.0, hold: bool = false, clock: f32 = 0.0, intro: f32 = 0.0, yaw: f32 = 0.0, grab: Option<f32> = .None, turned: f32 = 0.0, dragged: bool = false
+    free: f32 = -1.0, travel: f32 = 0.0, tasks: Vec<Task> = [], waiting: str = "", headless: bool = false
+}
+fn App.facts(a: App) -> view Facts { if a.demo { a.sample } else { a.real } }
+fn App.wide(a: App) -> f32 { a.w - (if a.w < 1120.0 { 296.0 } else { 344.0 }) }
+
+// ---- the example
+
+/// How much of the example's 6 GB recording has left the Mac at this moment.
+fn App.gone(a: App) -> f32 { ease((a.time - 11.6) / 1.5) - ease((a.time - 19.3) / 1.2) }
+fn App.used(a: App, i: u64) -> f32 { let f = a.facts().folders[i]; let n = f.used.to_f32(); if a.demo && i == 0 { n - 6.0e9 * a.gone() } else { n } }
+fn App.free_now(a: App) -> f32 { if a.demo { 94.0e9 + 6.0e9 * a.gone() } else { a.free } }
+fn App.chapter(a: App) -> u64 { if a.time < 3.2 { 0 } else if a.time < 8.6 { 1 } else if a.time < 11.6 { 2 } else if a.time < 15.2 { 3 } else { 4 } }
+
+fn App.camera(a: App) -> Camera {
+    let left = a.wide()
+    let unit = std.num.min((left - 36.0) / 20.0, (a.h - 262.0) / 12.1)
+    Camera { yaw: -0.50 + a.turned - (1.0 - ease(a.intro)) * 0.16, pitch: 0.56, unit, mid_x: left * 0.5 + 6.0, mid_y: 72.0 + (a.h - 208.0) * 0.535 }
+}
+fn App.blocks(a: App) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let f = a.facts()
+    let sizes: Vec<f32> = []
+    let who: Vec<u64> = []
+    let total: f32 = 0.0
+    for i in 0..f.folders.len() { if f.folders[i].known { total += a.used(i) } }
+    // Anything under half a percent would be a speck. It stays in the list.
+    for i in 0..f.folders.len() { if f.folders[i].known && a.used(i) > total * 0.005 && who.len() < 18 { who.push(i); sizes.push(if a.demo { f.folders[i].used.to_f32() } else { a.used(i) }) } }
+    let order = [i for i in 0..who.len()]
+    order.sort_by({ (x: u64, y: u64) -> std.Ordering => if sizes[x] > sizes[y] { .Less } else if sizes[x] < sizes[y] { .Greater } else { .Equal } })
+    let plan = floor_plan([sizes[i] for i in order], LOT)
+    let over = a.hovered()
+    for k in 0..order.len() {
+        let i = who[order[k]]
+        let r = plan[k]
+        let rise = ease(a.intro * 1.9 - k.to_f32() * 0.07)
+        let gap = std.num.min(0.09, std.num.min(r.w, r.h) * 0.12)
+        let lit: f32 = if over == Option.Some(i) { 1.0 } else if a.pick == i { 0.7 } else { 0.0 }
+        out.push(Block { folder: i, x: r.x + gap, z: r.y + gap, w: r.w - 2.0 * gap, d: r.h - 2.0 * gap, y: 0.0, h: std.num.max(0.02, stand(a.used(i), f.folders[i].limit.to_f32()) * rise), tint: CALM[k % 6], focus: lit, kind: 0 })
+    }
+    if a.parcel(out) is .Some(p) { out.push(p) }
+    out
+}
+/// The file in flight. Nothing is drawn unless something really is moving, or the example says so.
+fn App.parcel(a: App, blocks: [Block]) -> Option<Block> {
+    let f = a.facts()
+    let (s, seen): (f32, bool) = if a.demo {
+        if a.time < 15.2 { (0.06 * ease((a.time - 1.2) / 1.2) + 0.78 * ease((a.time - 3.2) / 5.0) + 0.16 * ease((a.time - 10.6) / 1.1), a.time > 1.2 && a.time < 11.7) } else { (1.0 - ease((a.time - 15.4) / 4.0), a.time > 15.4 && a.time < 19.4) }
+    } else { (a.travel, !f.now.name.is_empty()) }
+    if !seen { return .None }
+    let home: Option<Block> = .None
+    for b in blocks { if a.demo && b.folder == 0 || (!a.demo && f.folders[b.folder].name.contains(f.now.folder)) { home = .Some(b) } }
+    let from = if home is .Some(b) { V3 { x: b.x + b.w * 0.5, y: b.h, z: b.z + b.d * 0.5 } } else { V3 { x: 5.0, y: 1.0, z: 4.5 } }
+    let bob = 0.05 * std.f32.sin(a.clock * 2.2)
+    // Over the blocks first, then straight out through the doorway, smaller as it goes.
+    let size: f32 = 0.86 * (1.0 - 0.9 * ease((s - 0.93) / 0.07))
+    let z = if s < 0.86 { mix(from.z, 1.35, s / 0.86) } else { mix(1.35, -1.6, (s - 0.86) / 0.14) }
+    let y = mix(from.y + 0.05, 0.35, s) + 1.55 * std.f32.sin(3.14159 * std.num.clamp(s, 0.0, 1.0)) + bob
+    .Some(Block { folder: 0, x: mix(from.x, 12.9, s) - size * 0.5, z: z - size * 0.5, w: size, d: size, y, h: size * 0.8, tint: if a.demo && a.time < 8.6 { HOT } else { 0x6db4ff }, focus: 0.0, kind: 1 })
+}
+fn App.hovered(a: App) -> Option<u64> {
+    if a.tab != .Space { return .None }
+    for z in a.zones() { if z.act is .Pick(i) { if z.at.contains(a.mx, a.my) { return .Some(i) } } }
+    .None
+}
+
+// ---- where things are
+
+fn App.rows(a: App) -> u64 { std.num.min(a.facts().folders.len(), ((a.h - 404.0) / 33.0).to_u64()) }
+fn App.first(a: App) -> u64 { let n = a.rows(); if n == 0 || a.pick < n { 0 } else { a.pick + 1 - n } }
+/// Everything that can be clicked. Drawing and clicking both read this list.
+fn App.zones(a: App) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    let x: f32 = if a.headless || a.only { 118.0 } else { 178.0 }
+    if !a.only {
+        out.push(Zone { at: ui.Rect.new(x, 18.0, 64.0, 28.0), act: .Show(.Space), label: "Space" })
+        out.push(Zone { at: ui.Rect.new(x + 66.0, 18.0, 66.0, 28.0), act: .Show(.Moves), label: "Moves" })
+        out.push(Zone { at: ui.Rect.new(x + 134.0, 18.0, 60.0, 28.0), act: .Show(.Rules), label: "Rules" })
+    }
+    let r = a.w - 28.0
+    if a.demo {
+        out.push(Zone { at: ui.Rect.new(r - 84.0, 17.0, 84.0, 30.0), act: .Play, label: if a.time >= END { "Replay" } else if a.hold { "Play" } else { "Pause" } })
+        if !a.only { out.push(Zone { at: ui.Rect.new(r - 206.0, 17.0, 114.0, 30.0), act: .Leave, label: "Back to my Mac" }) }
+    } else {
+        out.push(Zone { at: ui.Rect.new(r - 126.0, 17.0, 126.0, 30.0), act: .Restart, label: "See how it works" })
+        out.push(Zone { at: ui.Rect.new(r - 242.0, 17.0, 108.0, 30.0), act: .Pause, label: if a.real.paused > 0 { "Resume" } else { "Pause for 1 h" } })
+    }
+    if a.tab == .Space {
+        let left = a.wide() + 8.0
+        for i in a.first()..a.first() + a.rows() { out.push(Zone { at: ui.Rect.new(left, 112.0 + 33.0 * (i - a.first()).to_f32(), a.w - left - 18.0, 33.0), act: .Pick(i) }) }
+    } else if a.tab == .Moves {
+        for i in 0..a.real.moves.len() {
+            let y = 168.0 + 46.0 * i.to_f32() - a.scroll
+            if y < 150.0 || y > a.h - 46.0 { continue() }
+            if a.real.moves[i].away() && a.waiting.is_empty() { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 96.0, y + 8.0, 96.0, 30.0), act: .Bring(i), label: "Bring back" }) }
+        }
+    } else {
+        for i in 0..a.real.rules.len() { let y = 168.0 + 54.0 * i.to_f32() - a.scroll; if y > 140.0 && y < a.h - 30.0 { out.push(Zone { at: ui.Rect.new(a.w - 28.0 - 46.0, y + 13.0, 46.0, 27.0), act: .Switch(i) }) } }
+    }
+    out
+}
+fn App.reach(a: App) -> f32 { match a.tab { .Space => 0.0, .Moves => std.num.max(0.0, 46.0 * a.real.moves.len().to_f32() + 200.0 - a.h), .Rules => std.num.max(0.0, 54.0 * a.real.rules.len().to_f32() + 200.0 - a.h) } }
+
+fn App.act(mut a: App, msg: Msg) {
+    match msg {
+        .Move { x, y } => { a.mx = x; a.my = y; if a.grab is .Some(from) { if std.f32.abs(x - from) > 3.0 { a.dragged = true }; if a.dragged { a.turned = std.num.clamp(a.yaw - (x - from) * 0.0022, -0.62, 0.42) } } }
+        .Down { x, y } => { a.mx = x; a.my = y; a.dragged = false; if a.tab == .Space && x < a.wide() && y > 70.0 && y < a.h - 150.0 { a.grab = .Some(x); a.yaw = a.turned } }
+        .Up { x, y } => {
+            a.mx = x; a.my = y; a.grab = .None
+            if a.dragged { a.dragged = false; return }
+            for z in a.zones() { if z.at.contains(x, y) { a.act(.Do(z.act)); return } }
+            if a.tab == .Space && x < a.wide() && y > 70.0 && y < a.h - 150.0 { if a.camera().pick(a.blocks(), x, y) is .Some(i) { a.pick = i } }
+        }
+        .Away => { a.mx = -1.0; a.my = -1.0 }
+        .Wheel(d) => a.scroll = std.num.clamp(a.scroll + d, 0.0, a.reach())
+        .Step(d) => { let n = a.facts().folders.len().to_i64(); if n > 0 { a.pick = ((a.pick.to_i64() + d + n) % n).to_u64() } }
+        .Do(act) => match act {
+            .Show(t) => { if !a.only { a.tab = t; a.scroll = 0.0; if t != .Space { a.demo = false } } }
+            .Play => { if a.time >= END || !a.demo { a.act(.Do(.Restart)) } else { a.hold = !a.hold } }
+            .Restart => { a.demo = true; a.tab = .Space; a.time = 0.0; a.hold = false; a.pick = 0 }
+            .Leave => { if !a.only { a.demo = false; a.pick = 0 } }
+            .Pause => a.tasks.push(.Pause(if a.real.paused > 0 { 0 } else { 1 }))
+            .Pick(i) => a.pick = i
+            .Bring(i) => { let id = a.real.moves[i].id.clone(); a.waiting = id.clone(); a.tasks.push(.Bring { id }) }
+            .Switch(i) => { a.real.rules[i].mode = if a.real.rules[i].mode == "automatic" { "review" } else { "automatic" }; a.tasks.push(.Switch { id: a.real.rules[i].id.clone(), on: a.real.rules[i].mode == "automatic" }) }
+        }
+    }
+}
+/// Moves the clocks. True while something on screen is still changing.
+fn App.advance(mut a: App, dt: f32) -> bool {
+    a.clock += dt
+    let settling = a.intro < 1.0
+    a.intro = std.num.min(1.0, a.intro + dt * 0.8)
+    if a.demo { let play = !a.hold && a.time < END; if play { a.time = std.num.min(END, a.time + dt) }; return settling || play }
+    let goal = a.real.free.to_f32()
+    if a.free < 0.0 { a.free = goal }
+    let shift = std.f32.abs(goal - a.free) > 4.0e6
+    a.free = if shift { mix(a.free, goal, std.num.min(1.0, dt * 3.0)) } else { goal }
+    let moving = !a.real.now.name.is_empty()
+    let aim: f32 = match a.real.now.stage { "Checking" => 0.05, "Uploading" => 0.80, "Verifying" => if a.real.now.back { 0.45 } else { 0.90 }, "Freeing space" => 1.0, "Downloading" => 0.80, _ => if a.real.now.back { 1.0 } else { 0.0 } }
+    a.travel = if moving { mix(a.travel, aim, std.num.min(1.0, dt * 1.3)) } else if a.real.now.back { 1.0 } else { 0.0 }
+    settling || shift || moving
+}
+
+/// The example has no names, sizes or paths from a real Mac.
+fn example() -> Facts {
+    let rows: [(str, u64, u64, str); 8] = [
+        ("Movies", 42, 30, "Recordings older than 30 days go to iCloud Drive.")
+        ("Build caches", 28, 18, "An open build still uses these, so Room leaves them alone.")
+        ("Virtual machines", 36, 50, "Only the app that made these disks may change them.")
+        ("Design library", 22, 30, "Room only watches this folder.")
+        ("Projects", 18, 24, "Pinned. Room never moves them.")
+        ("Downloads", 14, 20, "Everything here is younger than 30 days.")
+        ("Audio", 9, 12, "Whole projects stay together.")
+        ("App data", 6, 10, "Room only watches this folder.")
+    ]
+    let folders = [Folder { name: f.0.clone(), used: f.1 * 1_000_000_000, limit: f.2 * 1_000_000_000, known: true, note: f.3.clone(), problem: "" } for f in rows]
+    let points = [Point { at: (i.to_i64() - 336) * 1800 * 1_000_000_000, free: (112.0e9 - i.to_f32() * 69.9e6 + 1.1e9 * std.f32.sin(i.to_f32() / 15.0) + 0.4e9 * std.f32.cos(i.to_f32() / 4.1) + (if i > 170 { 5.5e9 } else { 0.0 })).to_u64() } for i in 0..337]
+    let last = points.len() - 1
+    points[last].free = 94_000_000_000
+    Facts { free: 94_000_000_000, folders: move folders, points: move points, marks: [Mark { at: -166 * 1800 * 1_000_000_000, what: "Build caches cleared", bytes: 5_500_000_000 }], on: true }
+}

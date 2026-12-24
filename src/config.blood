@@ -1,0 +1,99 @@
+/// `room.json`: what to watch, how much to keep free, and which rules may act.
+namespace room
+
+@derive(std.Json) struct Watch { name: str, path: Option<str> = .None, group: Option<str> = .None, limit: str, note: str = "" }
+@derive(std.Json, Eq) struct Rule { id: str, mode: str, hours: u64, batch: u64 = 4, prefix: str = "" }
+@derive(std.Json) struct Config { keepFree: str, repo: Option<str> = .None, folders: Vec<Watch>, rules: Vec<Rule> = [] }
+
+/// What each rule does, the youngest file it may ever touch in hours, and the budget that wakes it.
+struct Job { id: str, title: str, floor: u64, group: str, detail: str }
+fn jobs() -> Vec<Job> { [
+    Job { id: "downloads", title: "Old videos in Downloads", floor: 720, group: "", detail: "Archives MOV and MP4 files to iCloud Drive." }
+    Job { id: "desktop", title: "Screen recordings", floor: 720, group: "Desktop", detail: "Archives Desktop recordings of 50 MB or more while Desktop is over budget." }
+    Job { id: "zips", title: "ZIPs in Downloads", floor: 720, group: "", detail: "Archives ZIP files of 50 MB or more." }
+    Job { id: "ableton", title: "Ableton recordings", floor: 720, group: "", detail: "Archives whole unused Temp Projects after a test restore." }
+    Job { id: "cap", title: "Cap projects", floor: 720, group: "", detail: "Archives whole Cap recordings after a test restore, while Cap is closed." }
+    Job { id: "browser", title: "Test browser caches", floor: 48, group: "", detail: "Deletes four generated caches in closed test profiles." }
+    Job { id: "temp", title: "OpenCode temp", floor: 72, group: "", detail: "Deletes inactive scratch folders that hold only logs, caches and build files." }
+    Job { id: "buildcache", title: "Build caches", floor: 72, group: "outputs", detail: "Deletes ignored Next.js and Turbo caches in idle checkouts." }
+    Job { id: "scratchcache", title: "Claude test caches", floor: 72, group: "claude", detail: "Deletes browser caches in closed scratchpad profiles." }
+    Job { id: "frames", title: "Released frames", floor: 72, group: "opencode", detail: "Deletes numbered frames in folders you marked as disposable." }
+    Job { id: "bundles", title: "Test bundles", floor: 72, group: "jobs", detail: "Deletes the generated chat-host bundle in idle test jobs. Keeps their data." }
+    Job { id: "rotated", title: "Rotated logs", floor: 720, group: "logs", detail: "Deletes numbered old logs from OpenWork, OpenCode and Claude." }
+    Job { id: "whisper", title: "Whisper models", floor: 720, group: "", detail: "Deletes models that match the published checksum and can be downloaded again." }
+    Job { id: "diffusion", title: "DiffusionBee models", floor: 720, group: "", detail: "Deletes the original Stable Diffusion 1.5 downloads while the app is closed." }
+] }
+fn job(id: str) -> Option<Job> { for j in jobs() { if j.id == id { return .Some(Job { id: j.id.clone(), title: j.title.clone(), floor: j.floor, group: j.group.clone(), detail: j.detail.clone() }) } }; .None }
+fn rule_title(id: str) -> str { if id == "colima" { return "Docker disk" }; if job(id) is .Some(j) { j.title.clone() } else { id.clone() } }
+/// Archive rules send files to iCloud. The rest delete things that can be made again.
+fn archives(id: str) -> bool { has(["downloads", "desktop", "zips", "ableton", "cap"], id) }
+
+/// "100 GB" in decimal bytes.
+fn parse_size(s: str) -> u64 fails { Stop } {
+    let parts = s.split(" ")
+    let unit: f64 = if parts.len() != 2 { 0.0 } else { match parts[1] { "MB" => 1.0e6, "GB" => 1.0e9, "TB" => 1.0e12, _ => 0.0 } }
+    let n = if unit > 0.0 { std.num.parse_f64(parts[0]) ?? 0.0 } else { 0.0 }
+    if !(n > 0.0 && n < 1.0e6) { fail Stop { why: "write a size like \"100 GB\", not \"$s\"" } }
+    (n * unit).to_u64()
+}
+fn size(n: u64) -> str {
+    if n < 1_000_000 { return if n == 0 { "0 GB" } else { "under 1 MB" } }
+    if n < 1_000_000_000 { return "${(n + 500_000) / 1_000_000} MB" }
+    let h = (n + 5_000_000) / 10_000_000
+    if h >= 10_000 { return "${(h + 50) / 100} GB" }
+    let d = (h + 5) / 10
+    if d % 10 == 0 { "${d / 10} GB" } else { "${d / 10}.${d % 10} GB" }
+}
+
+fn config_path(h: Home) -> str { h.file("room.json") }
+/// A broken file stops Room. It never falls back to someone else's rules.
+fn read_config(h: Home) -> Config needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    if !there(config_path(h))? { fail Stop { why: "No settings yet. Run: room init" } }
+    let c = try { std.json.decode<Config>(read_text(config_path(h)) ?? "")? } catch {
+        std.json.Bad { at, .. } => fail Stop { why: "room.json has a mistake near character $at" }
+    }
+    let _ = parse_size(c.keepFree)?
+    let seen: Vec<str> = []
+    for f in c.folders {
+        let _ = parse_size(f.limit)?
+        if f.name.is_empty() || seen.contains(f.name) { fail Stop { why: "every folder needs its own name" } }
+        seen.push(f.name.clone())
+        if f.path.is_some() == f.group.is_some() { fail Stop { why: "${f.name} needs either a path or a group" } }
+        if f.path is .Some(p) { if !(p.starts_with("~/") || p.starts_with("/")) || p.split("/").contains("..") { fail Stop { why: "${f.name} needs a path starting with ~/ or /" } } }
+        if f.group is .Some(g) { if !has(["outputs", "claude", "opencode", "jobs", "logs"], g) || c.repo.is_none() { fail Stop { why: "${f.name} needs a known group and a repo" } } }
+    }
+    let ids: Vec<str> = []
+    for r in c.rules {
+        let .Some(j) = job(r.id) else { fail Stop { why: "unknown rule ${r.id}" } }
+        if ids.contains(r.id) { fail Stop { why: "${r.id} appears twice" } }
+        ids.push(r.id.clone())
+        if r.mode != "automatic" && r.mode != "review" { fail Stop { why: "${r.id} must be automatic or review" } }
+        if r.hours < j.floor || r.hours > 1_000_000 { fail Stop { why: "${r.id} cannot touch anything younger than ${j.floor} hours" } }
+        if r.batch < 1 || r.batch > 500 { fail Stop { why: "${r.id} needs a batch between 1 and 500" } }
+    }
+    c
+}
+fn Config.rule(c: Config, id: str) -> Option<Rule> { for r in c.rules { if r.id == id { return .Some(Rule { id: r.id.clone(), mode: r.mode.clone(), hours: r.hours, batch: r.batch, prefix: r.prefix.clone() }) } }; .None }
+fn Config.automatic(c: Config, id: str) -> Option<Rule> { if c.rule(id) is .Some(r) { if r.mode == "automatic" { return .Some(Rule { id: r.id.clone(), mode: r.mode.clone(), hours: r.hours, batch: r.batch, prefix: r.prefix.clone() }) } }; .None }
+fn save_config(h: Home, c: Config) needs { std.sys.Fs } fails { Stop } {
+    let text = try { std.json.format_pretty(std.json.encode(c))? } catch { std.json.Bad { .. } => fail Stop { why: "cannot write settings" } }
+    save(config_path(h), "$text\n")?
+}
+/// Turns one rule on or off. The rest of the file keeps its meaning.
+fn set_rule(h: Home, id: str, on: bool) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let fd = hold(h, "approval.lock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let c = read_config(h)?
+    let .Some(i) = c.rules.find_index({ r => r.id == id }) else { fail Stop { why: "no rule called $id" } }
+    c.rules[i].mode = if on { "automatic" } else { "review" }
+    save_config(h, c)?
+}
+/// Settings for a new Mac: watch what exists, change nothing.
+fn first_config(h: Home, keep: str) -> Config needs { std.sys.FsSys } fails { Stop } {
+    let _ = parse_size(keep)?
+    let out: Vec<Watch> = []
+    let known: [(str, str, str); 6] = [("Desktop", "~/Desktop", "15 GB"), ("Movies", "~/Movies", "50 GB"), ("Chrome", "~/Library/Application Support/Google/Chrome", "10 GB"), ("Xcode builds", "~/Library/Developer/Xcode/DerivedData", "20 GB"), ("Docker", "~/Library/Containers/com.docker.docker/Data", "60 GB"), ("Colima", "~/.colima/_lima/colima", "60 GB")]
+    for k in known { if there(h.expand(k.1))? { out.push(Watch { name: k.0.clone(), path: .Some(k.1.clone()), limit: k.2.clone() }) } }
+    let rules = [Rule { id: r.clone(), mode: "review", hours: 720, batch: 500 } for r in ["downloads", "zips"]]
+    Config { keepFree: keep.clone(), folders: move out, rules: move rules }
+}

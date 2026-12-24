@@ -1,11 +1,10 @@
 .DS_Store
-node_modules/
+.blood/
+.room-build/
+*.log
 .env
 .env.*
-*.log
+# Settings from earlier versions. They hold personal paths.
 room.local.ts
 recovery.local.ts
 management.local.json
-__pycache__/
-examples/proposed*.ts
-/.room-build/

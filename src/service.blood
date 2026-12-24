@@ -1,0 +1,44 @@
+/// The background check: one launchd job, every five minutes, for this user only.
+namespace room
+
+const LABEL: str = "local.room.monitor"
+fn plist(h: Home) -> str { "${h.user}/Library/LaunchAgents/$LABEL.plist" }
+fn domain() -> str needs { Darwin } { "gui/${Darwin.uid()}" }
+fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+fn running() -> bool needs { std.sys.Process, Darwin } { try { let _ = tool("/bin/launchctl", ["print", "${domain()}/$LABEL"], 10)?; true } catch { Stop { .. } => false } }
+/// The job on this Mac belongs to this program, not to an earlier version of Room.
+fn installed(h: Home) -> bool needs { std.sys.Fs, std.sys.Process, Darwin } { (read_text(plist(h)) ?? "").contains("<string>tick</string>") && running() }
+
+fn start(h: Home) needs { Mac } fails { Stop } {
+    let _ = read_config(h)?
+    let me = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot find this program" } }
+    // Waiting for the lock means a file in progress finishes before the job is replaced.
+    let fd = hold(h, "lock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    if running() { let _ = tool("/bin/launchctl", ["bootout", "${domain()}/$LABEL"], 30)? }
+    try { std.sys.Fs.make_dir_all("${h.user}/Library/LaunchAgents")? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot create LaunchAgents" } }
+    save(plist(h), """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>${xml(me)}</string><string>tick</string></array>
+<key>RunAtLoad</key><true/>
+<key>StartInterval</key><integer>300</integer>
+<key>ProcessType</key><string>Background</string>
+<key>StandardErrorPath</key><string>${xml(h.file("error.log"))}</string>
+</dict></plist>
+""")?
+    let _ = tool("/bin/launchctl", ["bootstrap", domain(), plist(h)], 30)?
+}
+fn stop(h: Home) needs { Mac } fails { Stop } {
+    let fd = hold(h, "lock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    if running() { let _ = tool("/bin/launchctl", ["bootout", "${domain()}/$LABEL"], 30)? }
+    if there(plist(h))? { unlink(plist(h))? }
+}
+/// What launchd runs.
+fn tick(h: Home) needs { Mac } fails { Stop } {
+    note_space(h, "", 0, 0)
+    run(h)?
+    let _ = measure_all(h, read_config(h)?)?
+}

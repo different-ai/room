@@ -1,0 +1,179 @@
+/// Room's own files. The journal is append-only and every other file is replaced whole, so an
+/// interrupted run leaves either the old state or the new one.
+namespace room
+
+const DAY: i64 = 86_400_000_000_000
+const HOUR: i64 = 3_600_000_000_000
+
+/// Where things live. Tests point all three at a temporary folder.
+@derive(Eq) pub struct Home { user: str, state: str, cloud: str }
+fn Home.real() -> Home needs { std.sys.Env } {
+    let user = std.sys.Env.var("HOME") ?? "/"
+    Home { state: "$user/Library/Application Support/Room", cloud: "$user/Library/Mobile Documents/com~apple~CloudDocs", user }
+}
+fn Home.file(h: Home, name: str) -> str { "${h.state}/$name" }
+fn Home.expand(h: Home, path: str) -> str { if path == "~" { h.user.clone() } else if path.starts_with("~/") { "${h.user}/${path[2..path.len()]}" } else { path.clone() } }
+/// How a path is shown: `~` for the home folder.
+fn Home.short(h: Home, path: str) -> str { if path.starts_with("${h.user}/") { "~${path[h.user.len()..path.len()]}" } else { path.clone() } }
+
+fn next(mut v: Vec<str>) -> Option<str> { try { .Some(v.pop()?) } catch { NotFound { .. } => .None } }
+fn has(xs: [str], x: str) -> bool { for y in xs { if y == x { return true } }; false }
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+fn now_ms() -> u64 needs { std.sys.Clock } { (now() / 1_000_000).to_u64() }
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None } }
+fn save(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot save Room's state" } }
+}
+fn make_folder(path: str) needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    if !there(path)? {
+        try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot create a folder" } }
+    }
+    solid(path)?
+}
+fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    let .Some(t) = read_text(path) else { return .None }
+    try { .Some(std.json.decode<T>(t)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One Room at a time, shared with every earlier version through the same lock files.
+fn hold(h: Home, name: str) -> std.os.Fd needs { std.sys.Fs } fails { Stop } {
+    let fd = try { std.sys.Fs.open(h.file(name), .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot open Room's lock" } }
+    let held = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !held { std.sys.Fs.close_quiet(move fd); fail Stop { why: "Room is already working" } }
+    fd
+}
+
+// ---- moves
+
+@derive(std.Json) struct Event { at: str, id: str, event: str, name: str, folder: Option<str> = .None, bytes: u64, hash: Option<str> = .None }
+@derive(std.Json) struct Entry { at: str, id: str, event: str, name: str, folder: str, bytes: u64, hash: str }
+
+const FOLDERS: [str; 6] = ["Downloads", "Desktop", "Movies", "ZIPs", "Cap", "Ableton"]
+fn is_project(folder: str) -> bool { folder == "Cap" || folder == "Ableton" }
+fn source_of(h: Home, folder: str) -> str {
+    match folder {
+        "ZIPs" => "${h.user}/Downloads"
+        "Cap" => "${h.user}/Library/Application Support/so.cap.desktop/recordings"
+        "Ableton" => "${h.user}/Music/Ableton/Live Recordings"
+        _ => "${h.user}/$folder"
+    }
+}
+fn cloud_of(h: Home, folder: str) -> str { "${h.cloud}/Room/$folder" }
+/// A plain file name: no path, nothing hidden, nothing a terminal would act on.
+fn plain(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.contains("/") { return false }
+    for ch in name.chars() { if ch < 32 || ch == 127 { return false } }
+    true
+}
+
+fn record(h: Home, e: Entry) needs { std.sys.Fs } fails { Stop } {
+    let line = std.json.encode(e)
+    line.push("\n")
+    try {
+        let fd = std.sys.Fs.open(h.file("events.jsonl"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { std.sys.IoError { .. } => fail Stop { why: "cannot write the journal" } }
+}
+/// A line cut short by a crash is skipped; every complete line is kept.
+fn journal(h: Home) -> Vec<Event> needs { std.sys.Fs } {
+    let out: Vec<Event> = []
+    let .Some(text) = read_text(h.file("events.jsonl")) else { return out }
+    for line in text.lines() {
+        if line.is_empty() { continue() }
+        let e = try { std.json.decode<Event>(line)? } catch { std.json.Bad { .. } => continue() }
+        if plain(e.name) && has(FOLDERS, e.folder ?? "Downloads") { out.push(move e) }
+    }
+    out
+}
+@derive(Eq) struct Moved { id: str, name: str, folder: str, bytes: u64, hash: str, state: str, at: i64 }
+/// The latest state of each move, newest first.
+fn moves(h: Home) -> Vec<Moved> needs { std.sys.Fs } {
+    let out: Vec<Moved> = []
+    let index: Map<str, u64> = Map.new()
+    for e in journal(h) {
+        let at = try { std.time.parse_rfc3339(e.at)?.ns } catch { std.Malformed { .. } => 0 }
+        let m = Moved { id: e.id.clone(), name: e.name.clone(), folder: (e.folder ?? "Downloads").clone(), bytes: e.bytes, hash: (e.hash ?? "").clone(), state: e.event.clone(), at }
+        if index.lookup(e.id) is .Some(i) { out[i] = move m } else { index.insert(e.id.clone(), out.len()); out.push(move m) }
+    }
+    out.sort_by({ (a: Moved, b: Moved) -> std.Ordering => b.at.cmp(a.at) })
+    out
+}
+/// iCloud holds a checked copy and the original has left this Mac.
+fn Moved.away(m: Moved) -> bool { has(["moved", "released", "stored"], m.state) }
+
+fn new_id() -> str needs { std.sys.Random } fails { Stop } {
+    let b = try { std.sys.Random.bytes(6)? } catch { std.os.Errno { .. } => fail Stop { why: "no randomness" } }
+    let s = std.enc.hex_str(b)
+    "${s[0..8]}-${s[8..12]}"
+}
+
+// ---- pins and pauses
+
+fn pin_file(h: Home, folder: str, name: str) -> str {
+    h.file("pins/${digest(if folder == "Downloads" || folder == "ZIPs" { name.clone() } else { "$folder/$name" })}")
+}
+fn pinned(h: Home, folder: str, name: str) -> bool needs { std.sys.FsSys } { try { there(pin_file(h, folder, name))? } catch { Stop { .. } => true } }
+fn set_pin(h: Home, folder: str, name: str, on: bool) needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    make_folder(h.file("pins"))?
+    let f = pin_file(h, folder, name)
+    if on { save(f, name)? } else if there(f)? { unlink(f)? }
+}
+/// Every pin, as the digests Room compares names and paths with.
+fn pins(h: Home) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { Stop } { if there(h.file("pins"))? { names(h.file("pins"))? } else { [] } }
+
+/// Milliseconds, or 0. A pause that cannot be read keeps Room paused.
+fn paused_until(h: Home) -> u64 needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let f = h.file("paused-until")
+    let exists = try { there(f)? } catch { Stop { .. } => true }
+    if !exists { return 0 }
+    let until = std.num.parse_u64((read_text(f) ?? "").trim()) ?? 0xffff_ffff_ffff
+    if until > now_ms() { until } else { 0 }
+}
+fn pause(h: Home, hours: u64) needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { Stop } {
+    let f = h.file("paused-until")
+    if hours > 0 { save(f, "${now_ms() + hours * 3_600_000}")? } else if there(f)? { unlink(f)? }
+}
+
+// ---- readings over time
+
+@derive(std.Json) struct Sample { at: u64, free: Option<u64> = .None, kind: Option<str> = .None, items: u64 = 0, private: u64 = 0 }
+@derive(Copy) struct Point { at: i64, free: u64 }
+struct Mark { at: i64, what: str, bytes: u64 }
+
+fn day_file(h: Home, at: i64) -> str { h.file("space-${std.time.format_date(std.time.civil_from_days(at / DAY))}.jsonl") }
+/// Display history only. It never decides what may move.
+fn note_space(h: Home, kind: str, items: u64, bytes: u64) needs { std.sys.Fs, std.sys.Clock, Darwin } {
+    let at = now()
+    let extra = if kind.is_empty() { "" } else { ",\"kind\":\"$kind\",\"items\":$items,\"private\":$bytes" }
+    try {
+        let fd = std.sys.Fs.open(day_file(h, at), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "{\"at\":${at / 1_000_000},\"free\":${free_space(h.user)}$extra}\n")?
+    } catch { std.sys.IoError { path, .. } => { let _ = path } }
+}
+fn history(h: Home, days: i64) -> (Vec<Point>, Vec<Mark>) needs { std.sys.Fs, std.sys.Clock } {
+    let points: Vec<Point> = []
+    let marks: Vec<Mark> = []
+    let at = now()
+    let start = at - days * DAY
+    for d in 0..(days + 1).to_u64() {
+        let .Some(text) = read_text(day_file(h, start + d.to_i64() * DAY)) else { continue() }
+        for line in text.lines() {
+            let s = try { std.json.decode<Sample>(line)? } catch { std.json.Bad { .. } => continue() }
+            let t = s.at.to_i64() * 1_000_000
+            if t < start || t > at { continue() }
+            if s.free is .Some(f) { points.push(Point { at: t, free: f }) }
+            if s.kind is .Some(k) { if s.items > 0 { marks.push(Mark { at: t, what: "${rule_title(k)} cleared", bytes: s.private }) } }
+        }
+    }
+    for e in journal(h) {
+        if e.event != "released" && e.event != "restored" { continue() }
+        let t = try { std.time.parse_rfc3339(e.at)?.ns } catch { std.Malformed { .. } => continue() }
+        if t >= start { marks.push(Mark { at: t, what: "${e.folder ?? "Downloads"} ${if e.event == "restored" { "brought back" } else { "to iCloud" }}", bytes: e.bytes }) }
+    }
+    points.sort_by({ (a: Point, b: Point) -> std.Ordering => a.at.cmp(b.at) })
+    (points, marks)
+}

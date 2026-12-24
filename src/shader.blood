@@ -1,0 +1,214 @@
+/// The room itself: a ray-traced architectural model, drawn by one Metal fragment shader.
+/// The quad that shows it is followed by one invisible quad per box, which carry the scene.
+namespace room
+
+extern service Materials { fn add(host: u64, slot: u32, source: [u8], entry: [u8]) -> u32 = "blood_mac_register_material"; }
+const SCENE: u32 = 1
+const DATA: u32 = 2
+
+const SHADER: str = r#"
+struct Box { float3 c, h; float3 tint; float focus; int kind; };
+struct Hit { float t; float3 n; int id; };
+constant float W = 16.0f, D = 9.0f, H = 4.3f, RAIL = 1.25f;
+constant float3 PAGE = float3(0.8388f, 0.8469f, 0.8714f);
+constant float3 HOT = float3(1.0f, 0.118f, 0.036f);
+constant float3 SKY = float3(0.42f, 0.70f, 1.0f);
+constant int FIXED = 5;
+
+static float hash21(float2 p) { p = fract(p * float2(123.34f, 456.21f)); p += dot(p, p + 45.32f); return fract(p.x * p.y); }
+static float grain(float2 p) {
+    float2 i = floor(p), f = fract(p); f = f * f * (3.0f - 2.0f * f);
+    return mix(mix(hash21(i), hash21(i + float2(1, 0)), f.x), mix(hash21(i + float2(0, 1)), hash21(i + 1.0f), f.x), f.y);
+}
+// Floor, right wall, and the back wall in three pieces around the doorway.
+static Box fixed_box(int i) {
+    Box b; b.focus = 0; b.kind = 9; b.tint = float3(0.90f, 0.895f, 0.885f);
+    float3 lo, hi;
+    if (i == 0) { lo = float3(0, -0.34f, -0.28f); hi = float3(W + 0.28f, 0, D); b.kind = 8; b.tint = float3(0.53f, 0.532f, 0.54f); }
+    else if (i == 1) { lo = float3(W, 0, -0.28f); hi = float3(W + 0.28f, H, D); }
+    else if (i == 2) { lo = float3(0, 0, -0.28f); hi = float3(11.45f, H, 0); }
+    else if (i == 3) { lo = float3(14.35f, 0, -0.28f); hi = float3(W, H, 0); }
+    else { lo = float3(11.45f, 3.15f, -0.28f); hi = float3(14.35f, H, 0); }
+    b.c = (lo + hi) * 0.5f; b.h = (hi - lo) * 0.5f;
+    return b;
+}
+static Box read_box(device const QuadInst *q, int n, int i) {
+    if (i >= n) return fixed_box(i - n);
+    device const QuadInst &d = q[i];
+    Box b;
+    float y = float(d.second_ink.x), tall = float(d.second_ink.y);
+    b.h = float3(d.rect.z, tall, d.rect.w) * 0.5f;
+    b.c = float3(d.rect.x - 100.0f, y, d.rect.y - 100.0f) + b.h;
+    b.tint = float3(d.fill.xyz); b.focus = float(d.second_ink.z); b.kind = int(float(d.border.x) - 0.5f);
+    return b;
+}
+static bool hit_box(float3 ro, float3 rd, Box b, thread float &t, thread float3 &n) {
+    float3 m = 1.0f / rd, k = abs(m) * b.h, o = m * (ro - b.c);
+    float3 t1 = -o - k, t2 = -o + k;
+    float a = max(max(t1.x, t1.y), t1.z), z = min(min(t2.x, t2.y), t2.z);
+    if (a > z || z < 0.0f || a < 0.0f || a > t) return false;
+    t = a; n = -sign(rd) * step(float3(a), t1);
+    return true;
+}
+static float seg(float3 ro, float3 rd, float3 pa, float sh) {
+    float dm = dot(rd.yz, rd.yz), k1 = (ro.x - pa.x) * dm, k2 = (ro.x + pa.x) * dm, k3 = dot(ro.yz + pa.yz, rd.yz);
+    float2 k5 = (ro.yz + pa.yz) * dm, k4 = 2.0f * pa.yz * rd.yz, k6 = 2.0f * pa.yz * dm;
+    for (int i = 0; i < 4; i++) {
+        float2 s = float2(i & 1, i >> 1);
+        float t = dot(s, k4) - k3;
+        if (t > 0.0f) { float3 v = float3(clamp(-rd.x * t, k1, k2), k5 - k6 * s) + rd * t; sh = min(sh, dot(v, v) / (t * t)); }
+    }
+    return sh;
+}
+// Penumbrae widen with distance from the box that casts them.
+static float shade_box(float3 ro, float3 rd, Box b, float sharp) {
+    float3 o = ro - b.c;
+    // Most boxes are nowhere near this ray, not even their penumbra.
+    float along = -dot(o, rd), size = length(b.h), room = size + max(along + size, 0.0f) * 1.7f / sharp;
+    if (along < -size || dot(o, o) - along * along > room * room) return 1.0f;
+    float3 m = 1.0f / rd, n = m * o, k = abs(m) * b.h, t1 = -n - k, t2 = -n + k;
+    float a = max(max(t1.x, t1.y), t1.z), z = min(min(t2.x, t2.y), t2.z);
+    if (a < z && z >= 0.0f) return 0.0f;
+    float s = seg(o, rd, b.h, 1.0f); s = seg(o.yzx, rd.yzx, b.h.yzx, s); s = seg(o.zxy, rd.zxy, b.h.zxy, s);
+    s = clamp(sharp * sqrt(s), 0.0f, 1.0f);
+    return s * s * (3.0f - 2.0f * s);
+}
+constant int MOST = 28;
+static bool in_door(float3 p) { return p.x > 11.45f && p.x < 14.35f && p.y > 0.0f && p.y < 3.15f; }
+// What one ray meets: a box, the page below, or the sky through the doorway.
+static Hit find(float3 ro, float3 rd, thread const Box *box, int total) {
+    Hit h; h.t = 1e5f; h.id = -1; h.n = float3(0, 1, 0);
+    for (int i = 0; i < total; i++) if (hit_box(ro, rd, box[i], h.t, h.n)) h.id = i;
+    float t = (-0.14f - ro.z) / rd.z;
+    if (t > 0.0f && t < h.t && in_door(ro + rd * t)) { h.t = t; h.id = -2; h.n = 0.0f; return h; }
+    if (h.id < 0) h.t = (-0.34f - ro.y) / rd.y;
+    return h;
+}
+static float3 shade(float3 ro, float3 rd, Hit h, thread const Box *box, int total, float sun, float lit, float time) {
+    bool page = h.id == -1;
+    float3 p = ro + rd * h.t, nor = h.n;
+    if (page) {
+        // Far from the model there is nothing to shade.
+        float2 away = max(abs(p.xz - float2(W, D) * 0.5f) - float2(W, D) * 0.5f, 0.0f);
+        if (length(away) > 5.0f) return PAGE;
+    }
+    Box self = box[max(h.id, 0)];
+    float3 L = normalize(float3(-0.52f, 1.0f, 0.42f));
+
+    float3 base = PAGE, glow = 0.0f;
+    float gloss = 0.0f;
+    if (!page) {
+        base = self.tint;
+        float3 l = p - self.c;
+        // Bend normals over the last few hundredths so every edge catches light.
+        float r = self.kind >= 8 ? 0.035f : 0.055f;
+        float3 e = smoothstep(self.h - r, self.h, abs(l)) * (1.0f - abs(h.n));
+        // Wall pieces meet without a seam; only the top edge is real.
+        if (self.kind == 9) e = float3(0, (H - p.y < r) ? e.y : 0.0f, 0);
+        nor = normalize(h.n + e * sign(l) * 0.85f);
+        if (self.kind == 0) {
+            float over = smoothstep(RAIL - 0.012f, RAIL + 0.012f, p.y);
+            base = mix(base, HOT, over);
+            base *= 1.0f - 0.35f * smoothstep(0.030f, 0.012f, abs(p.y - RAIL)) * step(0.5f, 1.0f - abs(h.n.y));
+            gloss = 0.16f;
+        } else if (self.kind == 1) { gloss = 0.35f; glow = base * 0.20f; }
+        else if (self.kind == 9) {
+            bool inside = (h.n.x < -0.5f || h.n.z > 0.5f) && p.y < H;
+            if (inside) base *= 1.0f - 0.30f * smoothstep(0.034f, 0.016f, abs(p.y - RAIL));
+            if (h.n.y > 0.5f) base = float3(0.93f);
+        } else if (self.kind == 8 && h.n.y > 0.5f) {
+            float2 u = (p.xz - float2(10.15f, 1.75f)) / 0.55f;
+            if (all(u > 0.0f) && all(u < 10.0f)) {
+                float2 cell = floor(u), f = fract(u) - 0.5f;
+                float at = cell.y * 10.0f + (fmod(cell.y, 2.0f) < 0.5f ? 9.0f - cell.x : cell.x);
+                float on = clamp(lit * 100.0f - at, 0.0f, 1.0f);
+                float2 g = abs(f) - 0.36f;
+                float edge = (length(max(g, 0.0f)) + min(max(g.x, g.y), 0.0f) - 0.07f) * 0.55f;
+                float inside = smoothstep(0.012f, -0.012f, edge);
+                // An empty socket is recessed: its near edges stay dark. Daylight fills it flush.
+                float recess = 0.50f + 0.20f * smoothstep(-0.02f, -0.18f, edge) - 0.10f * clamp((-f.x - f.y) * 1.2f, -1.0f, 1.0f);
+                float wave = 0.5f + 0.5f * sin(time * 1.4f - at * 0.16f);
+                base = mix(base, mix(base * recess, float3(0.66f, 0.74f, 0.88f), on), inside);
+                glow += inside * on * (0.17f + 0.07f * wave) * float3(0.78f, 0.88f, 1.0f) * (1.2f - 0.05f * cell.y);
+            }
+        }
+        float2 s = abs(h.n.y) > 0.5f ? p.xz : (abs(h.n.x) > 0.5f ? p.zy : p.xy);
+        base *= 0.985f + 0.03f * grain(s * 26.0f) - 0.012f * grain(s * 3.0f);
+    }
+
+    float direct = max(dot(nor, L), 0.0f), ao = 1.0f;
+    float3 q0 = p + h.n * 0.004f, bounce = 0.0f;
+    float3 door = float3(12.9f, 1.55f, -0.1f) - p;
+    float far = length(door); door /= far;
+    float open = max(dot(nor, door), 0.0f) * max(-door.z * -1.0f * 1.0f, 0.0f);
+    open = max(dot(nor, door), 0.0f) * clamp(-door.z, 0.0f, 1.0f) * 9.0f / (far * far + 5.0f);
+    for (int i = 0; i < total; i++) {
+        if (i == h.id) continue;
+        Box b = box[i];
+        if (direct > 0.0f) direct *= shade_box(q0, L, b, b.kind >= 8 ? 5.0f : 6.5f);
+        if (open > 0.002f && b.kind < 8) open *= mix(0.25f, 1.0f, shade_box(q0, door, b, 2.5f));
+        float3 v = max(abs(p - b.c) - b.h, 0.0f);
+        float d = length(v);
+        if (d > 3.2f) continue;
+        float3 to = normalize(b.c + clamp(p - b.c, -b.h, b.h) - p + 1e-4f);
+        float facing = clamp(0.35f + 0.65f * dot(nor, to), 0.0f, 1.0f);
+        ao *= 1.0f - (b.kind >= 8 ? 0.34f : 0.46f) * facing * exp(-d * 1.9f);
+        if (b.kind < 2) bounce += b.tint * facing * exp(-d * 1.5f) * 0.10f + (b.c.y + b.h.y > RAIL && b.kind == 0 ? HOT * facing * exp(-length(max(abs(p - float3(b.c.x, max(b.c.y + b.h.y - 0.3f, 1.4f), b.c.z)) - float3(b.h.x, 0.3f, b.h.z), 0.0f)) * 1.5f) * 0.20f : 0.0f);
+    }
+    if (page) {
+        float shadow = 1.0f - (1.0f - (direct / max(dot(nor, L), 1e-3f))) * 0.24f;
+        return PAGE * shadow * mix(0.72f, 1.0f, ao);
+    }
+    float up = 0.5f + 0.5f * nor.y;
+    float3 sky = mix(float3(0.40f, 0.41f, 0.435f), float3(0.52f, 0.555f, 0.62f), up);
+    float3 light = sky * ao * mix(0.86f, 1.0f, sun) + bounce * ao + direct * float3(1.06f, 0.965f, 0.84f) * mix(0.46f, 0.66f, sun) + open * SKY * 0.95f;
+    float3 col = base * light + glow;
+    float3 refl = reflect(rd, nor);
+    col += gloss * pow(clamp(dot(refl, L), 0.0f, 1.0f), 24.0f) * direct * 0.9f + gloss * 0.16f * pow(1.0f - clamp(-dot(rd, nor), 0.0f, 1.0f), 4.0f);
+    col = mix(col, col * 1.07f + base * 0.045f, self.focus * float(self.kind < 2));
+    return col;
+}
+// Looking out through the doorway: a clear sky, brighter toward the threshold.
+static float3 outside(float3 p) {
+    float3 s = mix(float3(0.90f, 0.965f, 1.0f), float3(0.33f, 0.62f, 0.98f), smoothstep(-0.1f, 1.15f, p.y / 3.15f));
+    float cloud = smoothstep(0.52f, 0.80f, 0.6f * grain(p.xy * float2(1.3f, 3.2f)) + 0.4f * grain(p.xy * float2(3.1f, 7.0f)));
+    return mix(s, float3(1.0f), 0.55f * cloud);
+}
+fragment QuadFOut room_scene(QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u [[buffer(1)]], constant float2 &target_px [[buffer(4)]]) {
+    device const QuadInst &me = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    int n = int(float(me.radii.x) + 0.5f);
+    float yaw = float(me.second_ink.x), pitch = float(me.second_ink.y), unit = float(me.second_ink.z);
+    float3 back = float3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch));
+    float3 right = float3(cos(yaw), 0, -sin(yaw)), up = cross(back, right);
+    float3 aim = float3(W * 0.5f, 1.05f, D * 0.5f);
+    float away = 46.0f;
+    float2 mid = quads[in.iid + 1].rect.xy;
+    Box box[MOST];
+    n = min(n, MOST - FIXED);
+    for (int i = 0; i < n + FIXED; i++) box[i] = read_box(quads + in.iid + 2, n, i);
+    const float2 at[4] = { float2(-0.125f, -0.375f), float2(0.375f, -0.125f), float2(0.125f, 0.375f), float2(-0.375f, 0.125f) };
+    float3 ro = aim + back * away, dirs[4], sum = 0.0f;
+    Hit hits[4];
+    for (int s = 0; s < 4; s++) {
+        float2 v = (pt + at[s] / u.scale - mid) / unit;
+        dirs[s] = normalize(right * v.x - up * v.y - back * away);
+        hits[s] = find(ro, dirs[s], box, n + FIXED);
+    }
+    // Four rays find the edges. Each surface they meet is shaded once, weighted by its share.
+    for (int s = 0; s < 4; s++) {
+        float share = 1.0f; bool seen = false;
+        for (int j = 0; j < 4; j++) {
+            if (j == s || hits[j].id != hits[s].id || dot(hits[j].n - hits[s].n, hits[j].n - hits[s].n) > 0.01f) continue;
+            if (j < s) { seen = true; break; }
+            share += 1.0f;
+        }
+        if (seen) continue;
+        float3 c = hits[s].id == -2 ? outside(ro + dirs[s] * hits[s].t) : shade(ro, dirs[s], hits[s], box, n + FIXED, float(me.fill.x), float(me.fill.y), float(me.fill.z));
+        sum += min(c, 1.0f) * share;
+    }
+    return quad_over(float4(sum * 0.25f, 1.0f));
+}
+fragment QuadFOut room_data(QuadVOut in [[stage_in]]) { discard_fragment(); return quad_over(float4(0)); }
+"#

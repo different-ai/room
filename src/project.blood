@@ -1,0 +1,241 @@
+/// Whole projects travel as one ZIP. Room unpacks it again and compares every file before it
+/// uploads anything, and once more before it removes the original.
+namespace room
+
+@derive(std.Json) struct Receipt { name: str, kind: str, tree: str, sha: str, bytes: u64 = 0 }
+
+fn matches_project(folder: str, top: str) -> bool needs { std.sys.FsSys } {
+    let n = leaf(top)
+    if !plain(n) || !kind_is(top, .Folder) { return false }
+    if folder == "Cap" { return n.ends_with(".cap") && kind_is("$top/recording-meta.json", .File) && kind_is("$top/content", .Folder) }
+    n.len() == 30 && n.ends_with(" Temp Project") && n.byte(4) == '-' && n.byte(7) == '-' && n.byte(10) == ' ' && kind_is("$top/Samples", .Folder) && kind_is("$top/Ableton Project Info", .Folder)
+}
+fn kind_is(path: str, k: Kind) -> bool needs { std.sys.FsSys } { try { info(path)?.kind == k } catch { Stop { .. } => false } }
+fn app_closed(folder: str) needs { std.sys.Process } fails { Stop } {
+    let p = processes()?
+    if folder == "Cap" && p.contains("/Cap.app/") { fail Stop { why: "close Cap first" } }
+    if folder == "Ableton" && (p.contains("/Ableton Live") || p.contains("/Contents/MacOS/Live")) { fail Stop { why: "close Ableton first" } }
+}
+
+// ---- walking
+
+@derive(Copy, Eq) enum Care { Look, Cache, Temp, Moved, Project }
+struct Part { rel: str, info: Info }
+struct Tree { parts: Vec<Part>, bytes: u64, private: u64 }
+fn finder_file(rel: str, i: Info) -> bool { leaf(rel) == ".DS_Store" || (leaf(rel) == "Icon\r" && i.size == 0) }
+/// Lists a whole folder, or refuses it. One busy, linked, shared, recent or protected item protects
+/// everything around it.
+fn walk(h: Home, top: str, cutoff: i64, care: Care, marked: [str]) -> Tree needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    let t = Tree { parts: [], bytes: 0, private: 0 }
+    let todo: Vec<str> = [""]
+    while next(mut todo) is .Some(rel) {
+        let p = "$top$rel"
+        let name = leaf(p)
+        let i = info(p)?
+        let folder = i.kind == .Folder
+        if !folder && (i.kind != .File || i.links != 1) { fail Stop { why: "linked or special" } }
+        if i.offline() { fail Stop { why: "not fully on this Mac" } }
+        let finder = care == .Project && !rel.is_empty() && finder_file(rel, i)
+        if protected(h, p, i, marked, finder) { fail Stop { why: "protected" } }
+        if care != .Project && care != .Look && has([".git", ".hg", ".svn", ".keep", ".room-pin", ".env"], name) { fail Stop { why: "protected" } }
+        if care == .Temp || care == .Moved {
+            if has(["src", "node_modules", "pg_wal", "objects", "refs", ".ssh", ".aws", ".config", "target"], name) { fail Stop { why: "working copy" } }
+            if !folder && name != ".DS_Store" && !has_extension(name, [".tmp", ".cache", ".log", ".pyc", ".o", ".pcm", ".tsbuildinfo", ".profraw"]) { fail Stop { why: "unrecognized contents" } }
+        }
+        // Renaming a folder to isolate it changes only that folder's own ctime.
+        let changed = if care == .Temp || (care == .Moved && !rel.is_empty()) { i.changed } else { 0 }
+        if !finder && std.num.max(i.used(), changed) >= cutoff { fail Stop { why: "recent" } }
+        if folder { for n in names(p)? { todo.push("$rel/$n") } } else {
+            let private = private_bytes(p, i)
+            if care != .Project && care != .Look && i.size > 0 && private == 0 { fail Stop { why: "shared with a snapshot or copy" } }
+            t.bytes += i.size
+            if !finder { t.private += private }
+        }
+        t.parts.push(Part { rel: move rel, info: i })
+    }
+    t
+}
+
+/// Every path with the hash of its contents and resource fork, in the form earlier receipts used.
+fn tree_hash(top: str, parts: [Part]) -> str needs { std.sys.Fs, Darwin } fails { Stop } {
+    let rows: Vec<(str, str)> = []
+    for p in parts {
+        let path = "$top${p.rel}"
+        let buf: [u8; 16384] = [0u8; 16384]
+        let n = c(path, { x => Darwin.listxattr(x, mut buf, 1) })
+        if n < 0 { fail Stop { why: "cannot verify attributes" } }
+        let fork = if std.text.from_utf8_lossy(buf[0..n.to_u64()]).contains("com.apple.ResourceFork") { "\"${sha256("$path/..namedfork/rsrc")?}\"" } else { "null" }
+        let data = if p.info.kind == .Folder { "null" } else { "\"${sha256(path)?}\"" }
+        rows.push((if p.rel.is_empty() { "." } else { p.rel[1..p.rel.len()].clone() }, "[$data, $fork]"))
+    }
+    rows.sort_by({ (a: (str, str), b: (str, str)) -> std.Ordering => std.bytes.cmp(a.0, b.0) })
+    let out = "{"
+    for i in 0..rows.len() { if i > 0 { out.push(", ") }; out.push(ascii_json(rows[i].0)); out.push(": "); out.push(rows[i].1) }
+    out.push("}")
+    digest(out)
+}
+fn ascii_json(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        if ch == '"' { out.push("\\\"") } else if ch == '\\' { out.push("\\\\") } else if ch >= 32 && ch < 127 { out.push(std.text.from_utf8([ch.to_u8()]) ?? "") } else if ch == '\n' { out.push("\\n") } else if ch == '\r' { out.push("\\r") } else if ch == '\t' { out.push("\\t") } else if ch < 0x10000 { out.push(escape(ch)) } else { out.push(escape(0xd800 + ((ch - 0x10000) >> 10))); out.push(escape(0xdc00 + ((ch - 0x10000) & 0x3ff))) }
+    }
+    out.push("\"")
+    out
+}
+fn escape(unit: u32) -> str { "\\u${std.enc.hex_str([(unit >> 8).to_u8(), (unit & 0xff).to_u8()])}" }
+fn state_hash(parts: [Part]) -> str {
+    let out = ""
+    for p in parts { out.push("${p.rel}\n${p.info.identity()}:${p.info.mode}\n") }
+    digest(out)
+}
+
+/// Another document that points into the project, or out of it, would break when it moves.
+fn standalone(h: Home, folder: str, top: str, parts: [Part]) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    if folder == "Cap" {
+        for p in parts {
+            if !p.rel.ends_with(".json") { continue() }
+            if p.info.size > 16_000_000 { fail Stop { why: "large project metadata" } }
+            let .Some(text) = read_text("$top${p.rel}") else { fail Stop { why: "unreadable project metadata" } }
+            for bad in ["\"/", "\"\\/", "\"~/", "\"file:", "\"../", "/../", "/..\""] { if text.contains(bad) { fail Stop { why: "the project points to files elsewhere" } } }
+        }
+        return
+    }
+    let todo: Vec<str> = [parent(source_of(h, folder))]
+    while next(mut todo) is .Some(dir) {
+        for n in names(dir)? {
+            let p = "$dir/$n"
+            let i = info(p)?
+            if i.kind == .Folder { todo.push(move p); continue() }
+            if !has_extension(n, [".als"]) { continue() }
+            if i.kind != .File || i.offline() || within(p, top) { fail Stop { why: "a Live set could not be checked" } }
+            let set = try { std.compress.gzip.decompress(std.sys.Fs.read(p)?, 64 << 20)? } catch { std.sys.IoError { .. } => fail Stop { why: "a Live set could not be checked" }, _ => fail Stop { why: "a Live set could not be checked" } }
+            if std.text.from_utf8_lossy(set).contains(leaf(top)) { fail Stop { why: "a Live set uses this recording" } }
+        }
+    }
+}
+
+fn project_candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac } fails { Stop } {
+    let folder = if r.id == "cap" { "Cap" } else { "Ableton" }
+    let root = source_of(h, folder)
+    if !there(root)? { return }
+    app_closed(folder)?
+    solid(root)?
+    let before = snapshots()?
+    let open = open_paths()?
+    let cutoff = now() - r.hours.to_i64() * HOUR
+    for n in names(root)? {
+        let top = "$root/$n"
+        if !matches_project(folder, top) || open.contains(top) || pinned(h, folder, "$n.zip") { continue() }
+        let t = try { walk(h, top, cutoff, .Project, marked)? } catch { Stop { .. } => continue() }
+        if t.private < 50_000_000 { continue() }
+        if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { q.conflicts += 1; continue() }
+        q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: "$n.zip", bytes: t.bytes, private: t.private, used: info(top)?.modified, identity: state_hash(t.parts) })
+    }
+    if snapshots()? != before { fail Stop { why: "disk snapshots changed while checking" } }
+}
+
+fn staging(h: Home, folder: str) -> str needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    make_folder(h.file("staging"))?
+    let dir = h.file("staging/$folder")
+    make_folder(dir)?
+    dir
+}
+/// Unpacks `zip` into a new folder and checks it against `expected`.
+fn unpack(h: Home, zip: str, into: str, name: str, expected: str) needs { Mac } fails { Stop } {
+    make_folder(into)?
+    let _ = tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), into.clone()], 3600)?
+    let found = names(into)?
+    if found.len() != 1 || found[0] != name { fail Stop { why: "the package did not unpack cleanly" } }
+    let t = walk_plain("$into/$name")?
+    if tree_hash("$into/$name", t)? != expected { fail Stop { why: "the unpacked copy does not match" } }
+}
+/// A listing with no opinion about age or marks, for copies Room made itself.
+fn walk_plain(top: str) -> Vec<Part> needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let out: Vec<Part> = []
+    let todo: Vec<str> = [""]
+    while next(mut todo) is .Some(rel) {
+        let i = info("$top$rel")?
+        if i.kind == .Other || (i.kind == .File && i.links != 1) { fail Stop { why: "linked or special" } }
+        if i.kind == .Folder { for n in names("$top$rel")? { todo.push("$rel/$n") } }
+        out.push(Part { rel: move rel, info: i })
+    }
+    out
+}
+
+fn send_project(h: Home, i: Item, goal: u64, mut n: Now) needs { Mac } fails { Stop } {
+    let name = i.name[0..i.name.len() - 4].clone()
+    let top = "${source_of(h, i.folder)}/$name"
+    let dir = staging(h, i.folder)?
+    let marked = pins(h)?
+    app_closed(i.folder)?
+    if free_space(h.user) < i.bytes * 2 + 3_000_000_000 { fail Stop { why: "not enough space to test the package" } }
+    stage(h, mut n, "Checking")?
+    let t = walk(h, top, 0x7fff_ffff_ffff_ffff, .Project, marked)?
+    if state_hash(t.parts) != i.identity { fail Stop { why: "changed since it was checked" } }
+    standalone(h, i.folder, top, t.parts)?
+    let expected = tree_hash(top, t.parts)?
+    let work = "$dir/work-${n.id}"
+    make_folder(work)?
+    // Only folders Room made in this run are ever removed whole.
+    defer { drop_work(work) }
+    let zip = "$work/${i.name}"
+    let _ = tool("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", "--zlibCompressionLevel", "0", top.clone(), zip.clone()], 3600)?
+    unpack(h, zip, "$work/test", name, expected)?
+    if state_hash(walk_plain(top)?) != i.identity { fail Stop { why: "changed while packing" } }
+    let packed = info(zip)?
+    if packed.size > cloud_room()? { fail Stop { why: "the package does not fit in iCloud" } }
+    let sha = sha256(zip)?
+    save(h.file("project-${n.id}.json"), std.json.encode(Receipt { name: i.name.clone(), kind: i.folder.clone(), tree: expected.clone(), sha: sha.clone(), bytes: i.bytes }))?
+    if send(h, zip, i.folder, packed.identity(), mut n)? != sha { fail Stop { why: "the package changed" } }
+
+    // The cloud copy is confirmed. Look at the original one last time, then set it aside whole.
+    app_closed(i.folder)?
+    let live = read_config(h)?
+    if live.automatic(i.rule).is_none() || !wanted(h, goal) || pinned(h, i.folder, i.name) { fail Stop { why: "no longer needed; the original stays" } }
+    let last = walk(h, top, 0x7fff_ffff_ffff_ffff, .Project, marked)?
+    if state_hash(last.parts) != i.identity || tree_hash(top, last.parts)? != expected || open_paths()?.contains(top) { fail Stop { why: "changed during the upload; the original stays" } }
+    let aside = "$work/original"
+    move_exclusive(top, aside)?
+    let moved = walk_plain(aside)?
+    let same = try { tree_hash(aside, moved)? == expected && moved.len() == last.parts.len() && !open_paths()?.contains(aside) } catch { Stop { .. } => false }
+    if !same { move_exclusive(aside, top)?; fail Stop { why: "changed at the last moment; the original stays" } }
+    remove_listed(aside, moved)?
+    let row = Entry { at: "", id: n.id.clone(), event: "", name: i.name.clone(), folder: i.folder.clone(), bytes: packed.size, hash: sha }
+    log(h, mut row, "released")?
+}
+fn drop_work(work: str) needs { std.sys.Fs, std.sys.FsSys } {
+    // An original that is still set aside is never removed here.
+    if !kind_is("$work/original", .Folder) { try { std.sys.Fs.remove_tree(work)? } catch { std.sys.IoError { path, .. } => { let _ = path } } }
+}
+/// Removes exactly the listed entries, children first. Anything new keeps its folder in place.
+fn remove_listed(top: str, parts: [Part]) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let p = "$top${parts[i].rel}"
+        let now = info(p)?
+        let was = parts[i].info
+        if now.ino != was.ino || now.dev != was.dev || now.kind != was.kind { fail Stop { why: "changed during cleanup" } }
+        if was.kind == .File {
+            if now.size != was.size || now.modified != was.modified || now.links != 1 { fail Stop { why: "changed during cleanup" } }
+            unlink(p)?
+        } else {
+            try { let _ = std.sys.FsSys.rmdir(p)? } catch { std.os.Errno { .. } => fail Stop { why: "changed during cleanup" } }
+        }
+    }
+}
+
+fn restore_project(h: Home, m: Moved, mut n: Now) needs { Mac } fails { Stop } {
+    let name = m.name[0..m.name.len() - 4].clone()
+    let top = "${source_of(h, m.folder)}/$name"
+    if there(top)? { fail Stop { why: "a project with that name is already there" } }
+    let .Some(r) = load<Receipt>(h.file("project-${m.id}.json")) else { fail Stop { why: "the project's receipt is missing" } }
+    if r.name != m.name || r.kind != m.folder || r.sha != m.hash { fail Stop { why: "the project's receipt does not match" } }
+    app_closed(m.folder)?
+    let work = "${staging(h, m.folder)?}/work-${m.id}"
+    make_folder(work)?
+    defer { drop_work(work) }
+    fetch(h, m, "$work/${m.name}", mut n)?
+    unpack(h, "$work/${m.name}", "$work/out", name, r.tree)?
+    move_exclusive("$work/out/$name", top)?
+}

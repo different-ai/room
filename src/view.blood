@@ -1,0 +1,308 @@
+/// Drawing the window. One page, one accent colour, and it only means "over budget".
+namespace room
+
+const PAGE: u32 = 0xecedf0
+const INK: u32 = 0x15181d
+const SOFT: u32 = 0x5f6670
+const FAINT: u32 = 0x9aa1ab
+const LINE: u32 = 0xd6d9de
+const SKY: u32 = 0x2f7fe0
+
+fn box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: u32, alpha: f32, radius: f32) { if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), radius, fill: ui.Color.from_rgb(c, alpha) }) } }
+fn font(size: f32, weight: u8) -> ui.Font { ui.Font.sized(size, weight) }
+fn text(mut v: ui.View<Msg>, s: str, x: f32, y: f32, size: f32, c: u32, weight: u8) { let _ = v.paint_text(s, ui.PaintText { at: ui.Rect.new(x, y, 1600.0, size * 1.5), font: font(size, weight), color: ui.Color.from_rgb(c, 1.0) }) }
+fn wide(mut v: ui.View<Msg>, s: str, size: f32, weight: u8) -> f32 { v.measure_text(s, font(size, weight)) }
+fn right(mut v: ui.View<Msg>, s: str, x: f32, y: f32, size: f32, c: u32, weight: u8) { let w = wide(mut v, s, size, weight); text(mut v, s, x - w, y, size, c, weight) }
+fn fit(mut v: ui.View<Msg>, s: str, w: f32, size: f32, weight: u8) -> str {
+    if wide(mut v, s, size, weight) <= w { return s.clone() }
+    let n = s.len()
+    while n > 0 { n = s.floor_char_boundary(n - 1); if wide(mut v, s[0..n], size, weight) + size * 0.8 <= w { break } }
+    "${s[0..n].trim()}…"
+}
+fn wrap(mut v: ui.View<Msg>, s: str, x: f32, y: f32, w: f32, size: f32, c: u32, most: u64) -> f32 {
+    let line = ""
+    let row: u64 = 0
+    let step = size * 1.42
+    for word in s.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && wide(mut v, longer, size, ui.FACE_REGULAR) > w {
+            if row + 1 >= most { text(mut v, "${fit(mut v, line, w - 12.0, size, ui.FACE_REGULAR)}…", x, y + step * row.to_f32(), size, c, ui.FACE_REGULAR); return step * most.to_f32() }
+            text(mut v, line, x, y + step * row.to_f32(), size, c, ui.FACE_REGULAR)
+            row += 1
+            line = word.clone()
+        } else { line = longer }
+    }
+    text(mut v, fit(mut v, line, w, size, ui.FACE_REGULAR), x, y + step * row.to_f32(), size, c, ui.FACE_REGULAR)
+    step * (row + 1).to_f32()
+}
+/// "27.6" and "GB", for the headline.
+fn split_size(n: f32) -> (str, str) {
+    let s = size(std.num.max(n, 0.0).to_u64())
+    let at = s.find(" ") ?? s.len()
+    (s[0..at].clone(), s[std.num.min(at + 1, s.len())..s.len()].clone())
+}
+
+fn draw(a: App, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Do(if a.demo { .Leave } else { .Show(.Space) }))
+    v.key(.Space, ui.Mods {}, .Do(.Play))
+    v.key(.Down, ui.Mods {}, .Step(1))
+    v.key(.Up, ui.Mods {}, .Step(-1))
+    v.key(.Char { ch: '1' }, ui.Mods {}, .Do(.Show(.Space)))
+    v.key(.Char { ch: '2' }, ui.Mods {}, .Do(.Show(.Moves)))
+    v.key(.Char { ch: '3' }, ui.Mods {}, .Do(.Show(.Rules)))
+    v.stack("room", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PAGE, 1.0)) }) }) { mut v =>
+        match a.tab { .Space => space(a, mut v), .Moves => moves_page(a, mut v), .Rules => rules_page(a, mut v) }
+        header(a, mut v)
+    }
+    v.on_input() { move e => match e.kind {
+        .Move => .Send(.Move { x: e.x, y: e.y })
+        .Down { button: .Left, .. } => .Send(.Down { x: e.x, y: e.y })
+        .Up { button: .Left } => .Send(.Up { x: e.x, y: e.y })
+        .Wheel { dy, .. } => .Send(.Wheel(-dy))
+        .Leave | .Cancel => .Send(.Away)
+        _ => .Pass
+    } }
+}
+fn header(a: App, mut v: ui.View<Msg>) {
+    let x: f32 = if a.headless || a.only && a.headless { 30.0 } else { 90.0 }
+    // The mark: a doorway with daylight in it.
+    box(mut v, x, 21.0, 19.0, 22.0, INK, 1.0, 5.0)
+    box(mut v, x + 6.0, 27.0, 7.0, 16.0, 0xbfe0ff, 1.0, 1.5)
+    text(mut v, "Room", x + 28.0, 19.5, 17.0, INK, ui.FACE_SEMIBOLD)
+    if a.demo { text(mut v, "Example", if a.only { x + 86.0 } else { x + 298.0 }, 23.5, 13.0, FAINT, ui.FACE_MEDIUM) }
+    for z in a.zones() {
+        let over = z.at.contains(a.mx, a.my)
+        match z.act {
+            .Show(t) => { if t == a.tab { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.95, 8.0) } else if over { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, 0.45, 8.0) }; centred(mut v, z, if t == a.tab { INK } else { SOFT }) }
+            .Restart | .Play => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, if over { 0x2b3038 } else { INK }, 1.0, 9.0); centred(mut v, z, 0xffffff) }
+            .Leave | .Pause | .Bring(_) => { box(mut v, z.at.x, z.at.y, z.at.w, z.at.h, 0xffffff, if over { 1.0 } else { 0.78 }, 9.0); centred(mut v, z, INK) }
+            _ => {}
+        }
+    }
+}
+fn centred(mut v: ui.View<Msg>, z: Zone, c: u32) { let w = wide(mut v, z.label, 13.0, ui.FACE_MEDIUM); text(mut v, z.label, z.at.x + (z.at.w - w) * 0.5, z.at.y + z.at.h * 0.5 - 8.0, 13.0, c, ui.FACE_MEDIUM) }
+
+/// One plain sentence about what Room is doing, and why nothing is moving when nothing is.
+fn App.sentence(a: App) -> str {
+    let f = a.real
+    if !f.trouble.is_empty() { return f.trouble.clone() }
+    if !f.now.name.is_empty() { return "${f.now.stage} ${f.now.name}" }
+    if f.paused > 0 { return "Paused. Nothing will move until you resume." }
+    if !f.on { return if f.older { "An earlier version of Room is doing the background checks." } else { "Room is not checking in the background. Run: room start" } }
+    if f.free >= f.goal { return "Room has stopped until space runs low again." }
+    if f.now.note.is_empty() { "Waiting for the first check." } else { "${f.now.note}." }
+}
+fn space(a: App, mut v: ui.View<Msg>) {
+    let f = a.facts()
+    let cam = a.camera()
+    let blocks = a.blocks()
+    let free = a.free_now()
+    let lit = std.num.clamp(free / std.num.max(f.goal.to_f32(), 1.0), 0.0, 1.0)
+    paint_scene(mut v, ui.Rect.new(0.0, 0.0, a.w, a.h), cam, blocks, lit, lit * ease(a.intro * 1.4 - 0.4), a.clock - std.f32.floor(a.clock / 44.88) * 44.88)
+    if blocks.is_empty() { text(mut v, "Measuring your folders…", cam.mid_x - 80.0, cam.mid_y - 60.0, 15.0, SOFT, ui.FACE_MEDIUM) }
+    let (rx, ry) = cam.project(WIDE, RAIL + 0.24, 5.0)
+    if a.intro > 0.9 { text(mut v, "budget line", rx - 32.0, ry - 14.0, 11.5, SOFT, ui.FACE_MEDIUM) }
+    let (tx, ty) = cam.project(13.3, 0.0, 8.30)
+    if a.intro > 0.9 { let s = "each tile is 1% of your goal"; let sw = wide(mut v, s, 11.5, ui.FACE_MEDIUM); text(mut v, s, tx - sw * 0.5, ty - 8.0, 11.5, 0x3a4149, ui.FACE_MEDIUM) }
+    let hover = if a.mx < a.wide() && a.my > 70.0 && a.my < a.h - 150.0 && a.grab.is_none() { cam.pick(blocks, a.mx, a.my) } else { a.hovered() }
+    let tagged = if hover is .Some(i) { i } else if a.demo && a.time < END { 0xffff } else { a.pick }
+    for b in blocks {
+        if b.kind != 0 || a.intro < 0.9 || b.folder == tagged { continue() }
+        // A name lies on its block when the block is big enough to carry it.
+        let name = f.folders[b.folder].name
+        let (x, y) = cam.project(b.x + b.w * 0.5, b.h, b.z + b.d * 0.5)
+        let (lx, _) = cam.project(b.x, b.h, b.z + b.d * 0.5)
+        let (rx, _) = cam.project(b.x + b.w, b.h, b.z + b.d * 0.5)
+        let w = wide(mut v, name, 13.0, ui.FACE_SEMIBOLD)
+        let clear = [x - w * 0.5, x, x + w * 0.5].all({ px => cam.pick(blocks, px, y) == Option.Some(b.folder) })
+        if clear && rx - lx > w + 14.0 && b.d * cam.unit > 34.0 { text(mut v, name, x - w * 0.5, y - 9.0, 13.0, if a.used(b.folder) > f.folders[b.folder].limit.to_f32() { 0xffffff } else { 0x2c343d }, ui.FACE_SEMIBOLD) }
+    }
+    tag(a, mut v, cam, blocks, tagged)
+    let (dx, dy) = cam.project(12.9, 3.62, 0.0)
+    let dw = wide(mut v, "iCloud", 13.0, ui.FACE_SEMIBOLD)
+    text(mut v, "iCloud", dx - dw * 0.5, dy - 9.0, 13.0, SOFT, ui.FACE_SEMIBOLD)
+
+    let (n, unit) = split_size(free)
+    text(mut v, n, 28.0, 68.0, 72.0, INK, ui.FACE_SEMIBOLD)
+    text(mut v, "$unit free", 38.0 + wide(mut v, n, 72.0, ui.FACE_SEMIBOLD), 114.0, 22.0, SOFT, ui.FACE_MEDIUM)
+    let short = f.goal.to_f32() - free
+    text(mut v, if short < 5.0e6 { "You have your ${size(f.goal)}." } else { "${size(short.to_u64())} short of your ${size(f.goal)} goal." }, 33.0, 156.0, 15.0, INK, ui.FACE_MEDIUM)
+    if !a.demo { let _ = wrap(mut v, a.sentence(), 33.0, 180.0, 235.0, 13.5, SOFT, 2) }
+    side(a, mut v)
+    chart(a, mut v)
+}
+/// A small label that belongs to one block.
+fn tag(a: App, mut v: ui.View<Msg>, cam: Camera, blocks: [Block], i: u64) {
+    let f = a.facts()
+    if i >= f.folders.len() || a.intro < 0.9 { return }
+    for b in blocks {
+        if b.kind != 0 || b.folder != i { continue() }
+        let (x, y) = cam.project(b.x + b.w * 0.5, b.h, b.z + b.d * 0.5)
+        let name = f.folders[i].name.clone()
+        let amount = size(a.used(i).to_u64())
+        let w = wide(mut v, name, 13.0, ui.FACE_SEMIBOLD) + wide(mut v, amount, 13.0, ui.FACE_REGULAR) + 34.0
+        let top = y - 54.0
+        box(mut v, x - 0.5, top + 28.0, 1.0, 22.0, INK, 0.55, 0.0)
+        box(mut v, x - 2.5, y - 5.0, 5.0, 5.0, INK, 1.0, 2.5)
+        box(mut v, x - w * 0.5, top, w, 29.0, 0xffffff, 0.96, 9.0)
+        text(mut v, name, x - w * 0.5 + 12.0, top + 6.5, 13.0, INK, ui.FACE_SEMIBOLD)
+        right(mut v, amount, x + w * 0.5 - 12.0, top + 6.5, 13.0, SOFT, ui.FACE_REGULAR)
+    }
+}
+fn side(a: App, mut v: ui.View<Msg>) {
+    let f = a.facts()
+    let x = a.wide() + 20.0
+    let r = a.w - 30.0
+    let over: u64 = 0
+    for i in 0..f.folders.len() { if a.used(i) > f.folders[i].limit.to_f32() { over += 1 } }
+    text(mut v, "Folders", x, 82.0, 15.0, INK, ui.FACE_SEMIBOLD)
+    let known = f.folders.any({ w => w.known })
+    right(mut v, if !known { "measuring…" } else if over == 0 { "all within budget" } else { "$over over budget" }, r, 83.0, 13.0, if over == 0 { SOFT } else { HOT }, ui.FACE_MEDIUM)
+    let hot = a.hovered()
+    for z in a.zones() {
+        let .Pick(i) = z.act else { continue() }
+        let w = f.folders[i]
+        let y = z.at.y
+        if i == a.pick { box(mut v, z.at.x, y, z.at.w, 32.0, 0xffffff, 0.92, 9.0) } else if hot == Option.Some(i) { box(mut v, z.at.x, y, z.at.w, 32.0, 0xffffff, 0.45, 9.0) }
+        let used = a.used(i)
+        let bad = w.known && used > w.limit.to_f32()
+        text(mut v, fit(mut v, w.name, r - x - 92.0, 14.0, ui.FACE_MEDIUM), x, y + 7.0, 14.0, INK, ui.FACE_MEDIUM)
+        right(mut v, if w.known { size(used.to_u64()) } else { "–" }, r, y + 7.0, 14.0, if bad { HOT } else { SOFT }, if bad { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    }
+    let y = 112.0 + 33.0 * a.rows().to_f32() + 18.0
+    box(mut v, x, y, r - x, 1.0, LINE, 1.0, 0.0)
+    if a.demo { story(a, mut v, x, y + 20.0, r - x); return }
+    if a.pick >= f.folders.len() { return }
+    let w = f.folders[a.pick]
+    text(mut v, fit(mut v, w.name, r - x, 17.0, ui.FACE_SEMIBOLD), x, y + 18.0, 17.0, INK, ui.FACE_SEMIBOLD)
+    let used = a.used(a.pick)
+    text(mut v, if w.known { "${size(used.to_u64())} of a ${size(w.limit)} budget" } else { if w.problem == "not measured yet" { "Not measured yet" } else { "Could not measure: ${w.problem}" } }, x, y + 44.0, 14.0, SOFT, ui.FACE_REGULAR)
+    if w.known { meter(mut v, x, y + 72.0, r - x, used, w.limit.to_f32()) }
+    if !w.note.is_empty() { let _ = wrap(mut v, w.note, x, y + 92.0, r - x, 13.5, SOFT, std.num.max(1, ((a.h - y - 150.0) / 19.2).to_u64())) }
+}
+fn meter(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, used: f32, limit: f32) {
+    let k = w / std.num.max(used, limit)
+    box(mut v, x, y, w, 5.0, LINE, 1.0, 2.5)
+    box(mut v, x, y, std.num.max(5.0, std.num.min(used, limit) * k), 5.0, INK, 1.0, 2.5)
+    if used > limit { box(mut v, x + limit * k + 2.0, y, (used - limit) * k - 2.0, 5.0, HOT, 1.0, 2.5) }
+}
+fn story(a: App, mut v: ui.View<Msg>, x: f32, y: f32, w: f32) {
+    let c = a.chapter()
+    let titles: [str; 5] = ["Find something safe to move", "Copy it to iCloud", "Check the copy", "Let the light in", "Bring it back any time"]
+    let words: [str; 5] = [
+        "A 6 GB recording is over 30 days old, closed and not pinned. The build caches are over budget too, but in use, so they stay."
+        "The original stays on this Mac while it uploads. Free space has not changed yet."
+        "Room compares both files and waits for iCloud to confirm. Only then does the original go."
+        "6 GB comes back and the goal is met, so Room stops, even with folders still over budget."
+        "The same file returns, checked again, to the place it came from. Room pins it so it stays."
+    ]
+    for i in 0..5 {
+        let left = x + i.to_f32() * (w + 5.0) / 5.0
+        let each = (w + 5.0) / 5.0 - 5.0
+        let starts: [f32; 6] = [0.0, 3.2, 8.6, 11.6, 15.2, 21.0]
+        let part = std.num.clamp((a.time - starts[i]) / (starts[i + 1] - starts[i]), 0.0, 1.0)
+        box(mut v, left, y, each, 3.0, LINE, 1.0, 1.5)
+        box(mut v, left, y, each * part, 3.0, INK, 1.0, 1.5)
+    }
+    let tall = wrap_title(mut v, titles[c], x, y + 20.0, w)
+    let _ = wrap(mut v, words[c], x, y + 28.0 + tall, w, 14.0, SOFT, 6)
+}
+fn wrap_title(mut v: ui.View<Msg>, s: str, x: f32, y: f32, w: f32) -> f32 {
+    if wide(mut v, s, 21.0, ui.FACE_SEMIBOLD) <= w { text(mut v, s, x, y, 21.0, INK, ui.FACE_SEMIBOLD); return 27.0 }
+    text(mut v, fit(mut v, s, w, 18.0, ui.FACE_SEMIBOLD), x, y, 18.0, INK, ui.FACE_SEMIBOLD)
+    24.0
+}
+
+fn chart(a: App, mut v: ui.View<Msg>) {
+    let f = a.facts()
+    let (x, y, w, h): (f32, f32, f32, f32) = (33.0, a.h - 92.0, a.wide() - 66.0, 58.0)
+    let week = 7 * DAY
+    let end = f.at
+    let start = end - week
+    let lo = f.goal.to_f32()
+    let hi = lo
+    for p in f.points { lo = std.num.min(lo, p.free.to_f32()); hi = std.num.max(hi, p.free.to_f32()) }
+    let now = a.free_now()
+    lo = std.num.min(lo, now)
+    hi = std.num.max(hi, now)
+    let k = (h - 6.0) / std.num.max(hi - lo, 1.0e9)
+    let bins = (w / 2.0).to_u64()
+    let seen = [-1.0f32 for _ in 0..bins]
+    for p in f.points { let i = ((p.at - start).to_f32() / week.to_f32() * bins.to_f32()); if i >= 0.0 { seen[std.num.min(i.to_u64(), bins - 1)] = p.free.to_f32() } }
+    if bins > 0 { seen[bins - 1] = now }
+    let at = if a.mx >= x && a.mx < x + w && a.my > y - 34.0 && a.my < a.h { ((a.mx - x) / 2.0).to_u64() } else { bins }
+    let last: f32 = -1.0
+    let quiet: u64 = 0
+    for i in 0..bins {
+        let n = seen[i]
+        let before = last
+        if n >= 0.0 { last = n; quiet = 0 } else { quiet += 1 }
+        // Short gaps between readings are bridged. Long ones stay blank.
+        if last < 0.0 || quiet > 6 { continue() }
+        let tall = std.num.max((last - lo) * k, 1.5)
+        box(mut v, x + i.to_f32() * 2.0, y + h - tall, 2.0, tall, 0x9cc7f5, if i == at { 1.0 } else { 0.42 }, 0.0)
+        let step = if before < 0.0 { 0.0 } else { (before - last) * k }
+        box(mut v, x + i.to_f32() * 2.0, y + h - tall - std.num.max(step, 0.0), 2.0, 1.75 + std.f32.abs(step), SKY, 1.0, 0.0)
+    }
+    let goal = y + h - (f.goal.to_f32() - lo) * k
+    for i in 0..(w / 7.0).to_u64() { box(mut v, x + i.to_f32() * 7.0, goal, 3.0, 1.0, FAINT, 1.0, 0.0) }
+    let note = ""
+    for m in f.marks {
+        let i = (m.at - start).to_f32() / week.to_f32() * w
+        if i < 0.0 || i > w { continue() }
+        box(mut v, x + i - 2.0, y + h + 6.0, 4.0, 4.0, INK, 0.75, 2.0)
+        if std.f32.abs(x + i - a.mx) < 4.0 && at < bins { note = "${m.what}, ${size(m.bytes)}" }
+    }
+    if at < bins {
+        box(mut v, x + at.to_f32() * 2.0, y - 4.0, 1.0, h + 4.0, INK, 0.8, 0.0)
+        let hours = ((bins - at).to_f32() / bins.to_f32() * 168.0).to_u64()
+        let when = if hours < 1 { "Now" } else if hours < 48 { "$hours h ago" } else { "${hours / 24} days ago" }
+        text(mut v, "$when: ${if seen[at] >= 0.0 { "${size(seen[at].to_u64())} free" } else { "no reading" }}${if note.is_empty() { "" } else { ". $note" }}", x, y - 25.0, 13.0, INK, ui.FACE_MEDIUM)
+    } else {
+        text(mut v, "Last 7 days", x, y - 25.0, 13.0, INK, ui.FACE_MEDIUM)
+        text(mut v, "Dots mark what Room did", x + 86.0, y - 25.0, 13.0, FAINT, ui.FACE_REGULAR)
+        right(mut v, "${size(f.goal)} goal", x + w, if goal - 19.0 < y - 26.0 { goal + 4.0 } else { goal - 19.0 }, 12.0, SOFT, ui.FACE_REGULAR)
+    }
+}
+
+fn title(a: App, mut v: ui.View<Msg>, big: str, small: str) {
+    box(mut v, 0.0, 0.0, a.w, 146.0, PAGE, 1.0, 0.0)
+    text(mut v, big, 30.0, 74.0, 30.0, INK, ui.FACE_SEMIBOLD)
+    text(mut v, fit(mut v, small, a.w - 60.0, 14.0, ui.FACE_REGULAR), 31.0, 114.0, 14.0, SOFT, ui.FACE_REGULAR)
+}
+fn moves_page(a: App, mut v: ui.View<Msg>) {
+    let away: u64 = 0
+    let bytes: u64 = 0
+    for m in a.real.moves { if m.away() { away += 1; bytes += m.bytes } }
+    let from = (std.num.max(0.0, a.scroll - 20.0) / 46.0).to_u64()
+    for i in from..std.num.min(a.real.moves.len(), from + (a.h / 46.0).to_u64() + 1) {
+        let m = a.real.moves[i]
+        let y = 168.0 + 46.0 * i.to_f32() - a.scroll
+        box(mut v, 30.0, y + 45.0, a.w - 60.0, 1.0, LINE, 1.0, 0.0)
+        text(mut v, fit(mut v, m.name, a.w - 520.0, 14.0, ui.FACE_MEDIUM), 31.0, y + 5.0, 14.0, INK, ui.FACE_MEDIUM)
+        text(mut v, "${m.folder}, ${std.time.format_date(std.time.civil_from_days(m.at / DAY))}", 31.0, y + 24.0, 12.0, FAINT, ui.FACE_REGULAR)
+        right(mut v, size(m.bytes), a.w - 330.0, y + 13.0, 14.0, SOFT, ui.FACE_REGULAR)
+        let state = if a.waiting == m.id { if a.real.now.stage.is_empty() { "Starting…" } else { "${a.real.now.stage}…" } } else if m.away() { "In iCloud" } else if m.state == "restored" { "Back on this Mac" } else { "Not moved" }
+        text(mut v, state, a.w - 290.0, y + 13.0, 14.0, if a.waiting == m.id { SKY } else { SOFT }, ui.FACE_REGULAR)
+    }
+    title(a, mut v, if away == 0 { "Nothing in iCloud yet" } else { "$away files in iCloud" }, if !a.real.trouble.is_empty() { a.real.trouble.clone() } else if away == 0 { "Files Room moves will show up here." } else { "${size(bytes)} that no longer takes up space here. Bring any of them back and Room will leave it alone." })
+}
+fn rules_page(a: App, mut v: ui.View<Msg>) {
+    let on: u64 = 0
+    for i in 0..a.real.rules.len() {
+        let r = a.real.rules[i]
+        let y = 168.0 + 54.0 * i.to_f32() - a.scroll
+        let live = r.mode == "automatic"
+        if live { on += 1 }
+        if y < 90.0 || y > a.h { continue() }
+        box(mut v, 30.0, y + 53.0, a.w - 60.0, 1.0, LINE, 1.0, 0.0)
+        text(mut v, rule_title(r.id), 31.0, y + 7.0, 14.0, INK, ui.FACE_MEDIUM)
+        let detail = if job(r.id) is .Some(j) { j.detail.clone() } else { "" }
+        text(mut v, fit(mut v, "$detail Older than ${if r.hours % 24 == 0 { "${r.hours / 24} days" } else { "${r.hours} hours" }}.", a.w - 400.0, 13.0, ui.FACE_REGULAR), 31.0, y + 27.0, 13.0, SOFT, ui.FACE_REGULAR)
+        right(mut v, if archives(r.id) { "to iCloud" } else { "deletes" }, a.w - 100.0, y + 17.0, 13.0, FAINT, ui.FACE_REGULAR)
+        let x = a.w - 74.0
+        box(mut v, x, y + 13.0, 46.0, 27.0, if live { INK } else { 0xc3c8cf }, 1.0, 13.5)
+        box(mut v, if live { x + 21.5 } else { x + 2.5 }, y + 15.5, 22.0, 22.0, 0xffffff, 1.0, 11.0)
+    }
+    title(a, mut v, "$on rules may act on their own", "They only run while free space is below your goal, and stop as soon as it is met. Switched off, a rule only shows up in room plan.")
+}

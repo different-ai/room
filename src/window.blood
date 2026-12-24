@@ -1,0 +1,177 @@
+/// Opening the window, feeding it facts and carrying out what it asks for.
+namespace room
+
+fn gather(h: Home) -> Facts needs { Mac } {
+    let f = Facts { free: free_space(h.user), now: latest(h), moves: moves(h), reports: reports(h), paused: paused_until(h), on: installed(h), at: now() }
+    let (points, marks) = history(h, 7)
+    f.points = move points
+    f.marks = move marks
+    try {
+        let c = read_config(h)?
+        f.goal = parse_size(c.keepFree)?
+        let rs = readings(h)
+        for w in c.folders {
+            let r = rs.find_index({ r => r.name == w.name })
+            let x = Folder { name: w.name.clone(), used: 0, limit: parse_size(w.limit)?, known: false, note: w.note.clone(), problem: "not measured yet" }
+            if r is .Some(i) { x.used = rs[i].used ?? 0; x.known = rs[i].used.is_some(); x.problem = rs[i].problem.clone() }
+            f.folders.push(move x)
+        }
+        f.folders.sort_by({ (a: Folder, b: Folder) -> std.Ordering => { let (p, q) = (a.used > a.limit, b.used > b.limit); if p != q { if p { .Less } else { .Greater } } else { b.used.cmp(a.used) } } })
+        f.rules = c.rules
+    } catch { Stop { why } => f.trouble = why }
+    f.older = !f.on && running()
+    f
+}
+/// Folder sizes age. The window refreshes them itself when nothing else has for ten minutes.
+fn refresh_sizes(h: Home) needs { Mac } {
+    let rs = readings(h)
+    let fresh = !rs.is_empty() && rs.all({ r => r.at + 600_000 > now_ms() })
+    if !fresh { try { let _ = measure_all(h, read_config(h)?)? } catch { Stop { why } => { let _ = why } } }
+}
+fn perform(h: Home, t: Task) -> str needs { Mac } {
+    try {
+        match t {
+            // A restore needs downloads switched on for its whole process, so it gets its own.
+            .Bring { id } => { bring(id)? }
+            .Pause(n) => pause(h, n)?
+            .Switch { id, on } => set_rule(h, id, on)?
+        }
+        ""
+    } catch { Stop { why } => why }
+}
+fn bring(id: str) needs { std.sys.Process } fails { Stop } {
+    let o = try {
+        let c = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut c, "back")
+        std.sys.arg(mut c, id)
+        std.sys.Process.run_status(c)?
+    } catch { std.sys.IoError { .. } => fail Stop { why: "cannot start the restore" } }
+    if !(o.status == std.sys.Exit.Code { code: 0 }) { fail Stop { why: "Could not bring it back: ${o.stderr.trim().replace("room: ", "")}" } }
+}
+
+fn dress(sh: ui.Window) -> bool needs { Materials } { let host = sh.core.host_handle(); Materials.add(host, SCENE, SHADER, "room_scene") == SCENE && Materials.add(host, DATA, SHADER, "room_data") == DATA }
+
+fn open_window(h: Home, demo: bool) -> u8 needs { Mac, ui.WindowHost, Materials, std.tasks.Tasks, std.sys.Stdio } {
+    let (w, tall): (f32, f32) = (1320.0, 850.0)
+    let a = App { real: Facts {}, sample: example(), demo, only: demo, w, h: tall }
+    if !demo { a.real = gather(h) }
+    let sh = ui.Window.open(w, tall, "Room", ui.tokens.Theme.Light, ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 980.0, min_h_pt: 700.0 })
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if !dress(sh) { std.sys.Stdio.eprintln("room: this Mac cannot run the 3D view"); return 3 }
+    let scene = ui.Scene.open<Msg>(8192, w, tall)
+    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let work: std.sync.Channel<Task> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer (move news).release()
+    defer (move work).release()
+    defer (move done).release()
+    scope {
+        if !demo {
+            let watcher = fork { watch(h, news) }
+            let sizes = fork { measuring(h) }
+            let worker = fork { working(h, work, done) }
+            show(mut a, mut sh, mut scene, news, work, done)
+            std.sync.Channel.close(work)
+            watcher.cancel()
+            sizes.cancel()
+            worker.cancel()
+        } else { show(mut a, mut sh, mut scene, news, work, done) }
+    }
+    0
+}
+/// The full picture is read twice a minute and after every move. In between, one small file and one
+/// call to macOS are enough.
+enum News { All(Facts), Pulse { free: u64, now: Now, paused: u64 } }
+fn watch(h: Home, news: std.sync.Channel<News>) needs { Mac, std.tasks.Tasks } {
+    let ticks: u64 = 0
+    let id = ""
+    loop {
+        let n = latest(h)
+        let free = free_space(h.user)
+        let paused = paused_until(h)
+        if ticks % 30 == 0 || n.id != id { id = n.id.clone(); let _ = news.try_send(.All(gather(h))) } else { let _ = news.try_send(.Pulse { free, now: move n, paused }) }
+        ticks += 1
+        try { std.tasks.sleep(std.time.millis(1000))? } catch { std.tasks.Cancelled { .. } => return }
+        continue()
+    }
+}
+fn measuring(h: Home) needs { Mac, std.tasks.Tasks } { loop { refresh_sizes(h); try { std.tasks.sleep(std.time.millis(30_000))? } catch { std.tasks.Cancelled { .. } => return }; continue() } }
+fn working(h: Home, work: std.sync.Channel<Task>, done: std.sync.Channel<str>) needs { Mac, std.tasks.Tasks } {
+    loop {
+        let t = try { work.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let _ = done.try_send(perform(h, t))
+        continue()
+    }
+}
+fn show(mut a: App, mut sh: ui.Window, mut scene: ui.Scene<Msg>, news: std.sync.Channel<News>, work: std.sync.Channel<Task>, done: std.sync.Channel<str>) needs { ui.WindowHost } {
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let last = std.perf.now_ns()
+    let moving = true
+    let said = ""
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+        let open = sh.poll_inputs_with(if moving { 1 } else { 120 }, mut into, mut scene, mut a, ui.OutlineText {}, draw) { mut a, move msg, move cmds => a.act(msg); move cmds }
+        if !open { return }
+        for t in std.mem.replace(mut a.tasks, []) { let _ = work.try_send(match t { .Bring { id } => .Bring { id: id.clone() }, .Pause(n) => .Pause(n), .Switch { id, on } => .Switch { id: id.clone(), on } }) }
+        while done.try_recv() is .Ok(s) { said = move s; a.waiting = ""; scene.invalidate() }
+        while news.try_recv() is .Ok(n) {
+            let f = match move n {
+                .All(f) => move f
+                .Pulse { free, now, paused } => {
+                    let same = a.real.paused == paused && a.real.now.stage == now.stage && a.real.now.note == now.note && size(a.real.free) == size(free)
+                    a.real.free = free; a.real.now = move now; a.real.paused = paused
+                    if !same { scene.invalidate() }
+                    continue()
+                }
+            }
+            let name = if !a.demo && a.pick < a.real.folders.len() { a.real.folders[a.pick].name.clone() } else { "" }
+            a.real = move f
+            if a.real.trouble.is_empty() { a.real.trouble = said.clone() }
+            if a.real.folders.find_index({ x => x.name == name }) is .Some(i) { a.pick = i }
+            scene.invalidate()
+        }
+        let vp = scene.vp()
+        a.w = std.num.max(980.0, vp.w)
+        a.h = std.num.max(700.0, vp.h)
+        let t = std.perf.now_ns()
+        moving = a.advance(std.num.min((t - last).to_f64() / 1.0e9, 0.05).to_f32())
+        last = t
+        if moving { scene.invalidate() }
+        let kind = scene.step_host_with(a, mut sh, draw)
+        if !(kind is .Idle) { let _ = sh.present(mut scene, kind, scene.wants_frame() || moving) }
+        continue()
+    }
+}
+
+/// `room picture <space|moves|rules|demo> <seconds> <width> <height>` writes raw frames for docs and
+/// tests. `demo all` writes the whole example at 60 frames a second.
+fn picture(h: Home, what: str, when: str, w: f32, tall: f32) -> u8 needs { Mac, ui.WindowHost, Materials, std.sys.Stdio } {
+    let demo = what == "demo"
+    let a = App { real: if demo { Facts {} } else { gather(h) }, sample: example(), demo, only: demo, w, h: tall, headless: true, tab: match what { "moves" => .Moves, "rules" => .Rules, _ => .Space } }
+    let sh = ui.Window.open(w, tall, "Room", ui.tokens.Theme.Light, ui.SurfaceMode.Headless)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if !dress(sh) { return 3 }
+    let scene = ui.Scene.open<Msg>(8192, w, tall)
+    let film = when == "all"
+    let px: buf<u8> = std.buf.new<u8>()
+    let slowest: u64 = 0
+    if !film { a.time = (std.num.parse_f64(when) ?? 0.0).to_f32(); a.clock = a.time; a.intro = 1.0; a.free = a.real.free.to_f32(); a.pick = 0 }
+    let frames: u64 = if film { (END * 60.0).to_u64() + 60 } else { 1 }
+    for i in 0..frames {
+        if film && i > 0 { let _ = a.advance(1.0 / 60.0) }
+        let t = std.perf.now_ns()
+        scene.invalidate()
+        let kind = scene.step_host_with(a, mut sh, draw)
+        slowest = std.num.max(slowest, std.perf.now_ns() - t)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        let n = sh.pixel_size().byte_len()
+        if px.len() != n { px = std.buf.filled<u8>(n, 0) }
+        let got = { let into: [u8] = std.buf.slice_u8_mut(mut px, 0, n); sh.read_pixels(mut into) }
+        if got != n { return 4 }
+        try { std.sys.Stdio.write_out(px.slice(0, n))? } catch { std.sys.IoError { .. } => return 5 }
+    }
+    std.sys.Stdio.eprintln("slowest frame ${slowest / 1000} µs on the CPU")
+    0
+}
