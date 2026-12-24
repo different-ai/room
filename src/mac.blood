@@ -134,8 +134,10 @@ fn private_bytes(path: str, i: Info) -> u64 needs { Darwin } {
     if flags & 0x41 == 0 { most } else { std.num.min(private, most) }
 }
 
-/// Room never reads a file that would first have to come back from the cloud.
+/// Room never reads a file that would first have to come back from the cloud, and its own reading
+/// never counts as somebody using a file.
 fn block_downloads() needs { Darwin } fails { Stop } {
+    if Darwin.set_policy(2, 0, 1) != 0 || Darwin.policy(2, 0) != 1 { fail Stop { why: "cannot read without a trace" } }
     if Darwin.set_policy(3, 0, 1) != 0 || Darwin.policy(3, 0) != 1 { fail Stop { why: "cannot disable downloads" } }
 }
 /// Restoring is the one job that has to read a file while iCloud delivers it.

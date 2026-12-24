@@ -263,3 +263,21 @@ test "a file in a snapshot counts as its own, a clone does not" {
         assert private_bytes(f, info(f)?) == 0 && private_bytes("${h.user}/two.bin", info("${h.user}/two.bin")?) == 0
     }
 }
+test "a project may name its own files, not someone else's" {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa } {
+        let t = std.r#test.TempDir.with_prefix("room")?
+        defer (move t).close()?
+        let h = stage_home(t.path())?
+        let top = "${h.user}/a.cap"
+        folder(top)?
+        write("${h.user}/other.png", "x")?
+        for ok in ["$top/content/bg.png", "/", "/mc", "/System/Library/Desktop Pictures/x.heic", "/Applications/Cap.app/bg.jpg", "a/b", ""] { assert !points_away(top, std.json.Value.parse("{\"a\":[{\"p\":\"$ok\"}]}")?) }
+        // Room looking at a file is not somebody using it.
+        write("$top/meta.json", "{}")?
+        age(top)?
+        block_downloads()?
+        let _ = sha256("$top/meta.json")?
+        assert info("$top/meta.json")?.used() < now() - 30 * DAY
+        for no in ["${h.user}/other.png", "/Volumes/Drive/clip.mov", "../b.cap/x", "file:///tmp/x", "~/x", "${top}2/x/../y"] { assert points_away(top, std.json.Value.parse("{\"a\":[{\"p\":\"$no\"}]}")?) }
+    }
+}

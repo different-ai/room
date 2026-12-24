@@ -89,14 +89,29 @@ fn state_hash(parts: [Part]) -> str {
     digest(out)
 }
 
+/// Whether a setting names a file outside the project. Its own files are fine, because a project
+/// always returns to the folder it left. So are pictures that ship with an app or with macOS.
+fn points_away(top: str, v: std.json.Value) -> bool needs { std.sys.FsSys } {
+    match v {
+        .Str { value: s } => {
+            if s.starts_with("~/") || s.starts_with("file:") || s.starts_with("../") || s.contains("/../") || s.ends_with("/..") { return true }
+            if !s.starts_with("/") || s.len() < 3 || within(s, top) || s.starts_with("/Applications/") || s.starts_with("/System/") { return false }
+            // A path on a disk that is not connected counts too.
+            s.starts_with("/Volumes/") || (try { there(s)? } catch { Stop { .. } => true })
+        }
+        .List { items } => { for i in 0..items.len() { let x = std.buf.get<std.json.Value>(items, i); if points_away(top, x) { return true } }; false }
+        .Object { values, .. } => { for i in 0..values.len() { let x = std.buf.get<std.json.Value>(values, i); if points_away(top, x) { return true } }; false }
+        .Null | .Bool { .. } | .Number { .. } => false
+    }
+}
 /// Another document that points into the project, or out of it, would break when it moves.
 fn standalone(h: Home, folder: str, top: str, parts: [Part]) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
     if folder == "Cap" {
         for p in parts {
             if !p.rel.ends_with(".json") { continue() }
             if p.info.size > 16_000_000 { fail Stop { why: "large project metadata" } }
-            let .Some(text) = read_text("$top${p.rel}") else { fail Stop { why: "unreadable project metadata" } }
-            for bad in ["\"/", "\"\\/", "\"~/", "\"file:", "\"../", "/../", "/..\""] { if text.contains(bad) { fail Stop { why: "the project points to files elsewhere" } } }
+            let v = try { std.json.Value.parse(read_text("$top${p.rel}") ?? "")? } catch { std.json.Bad { .. } => fail Stop { why: "unreadable project metadata" } }
+            if points_away(top, v) { fail Stop { why: "the project uses a file from somewhere else" } }
         }
         return
     }
@@ -130,6 +145,8 @@ fn project_candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac
         let t = try { walk(h, top, cutoff, .Project, marked)? } catch { Stop { why } => { q.keep(r, if why == "recent" { "used too recently" } else { why }, size_up(top, now() + 30 * 1_000_000_000).own); continue() } }
         if t.private < 50_000_000 { q.keep(r, "small", t.private); continue() }
         if there("${cloud_of(h, folder)}/$n.zip")? || there(h.file("staging/$folder/$n.zip"))? { q.conflicts += 1; q.keep(r, "same name already in iCloud", t.private); continue() }
+        let alone = try { standalone(h, folder, top, t.parts)?; "" } catch { Stop { why } => why }
+        if !alone.is_empty() { q.keep(r, alone, t.private); continue() }
         q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: "$n.zip", bytes: t.bytes, private: t.private, used: info(top)?.modified, identity: state_hash(t.parts) })
     }
     if snapshots()? != before { fail Stop { why: "disk snapshots changed while checking" } }

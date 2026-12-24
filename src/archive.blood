@@ -222,7 +222,7 @@ fn queue(h: Home, c: Config, review: bool) -> Queue needs { Mac } {
         // A budgeted folder gives up only what it needs to get back under its limit.
         let left = overage(h, c, r.id) ?? 0xffff_ffff_ffff
         let taken: u64 = 0
-        for i in move mine { if left == 0 || (!review && taken >= r.batch) { break }; left = left.saturating_sub(i.private); taken += 1; q.items.push(move i) }
+        for i in move mine { if left == 0 { break }; left = left.saturating_sub(i.private); taken += 1; q.items.push(move i) }
     }
     q
 }
@@ -261,10 +261,15 @@ fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } f
     n.count = q.items.len()
     let space = if n.count > 0 { cloud_room()? } else { 0 }
     let skipped: u64 = 0
+    let refused: Vec<str> = []
+    let sent: Map<str, u64> = Map.new()
     for i in q.items {
         if !wanted(h, goal) { break }
         let live = read_config(h)?
-        if live.automatic(i.rule).is_none() || pinned(h, i.folder, i.name) { continue() }
+        let .Some(rule) = live.automatic(i.rule) else { continue() }
+        let tried = sent.lookup(i.rule) ?? 0
+        if pinned(h, i.folder, i.name) || tried >= rule.batch { continue() }
+        sent.insert(i.rule.clone(), tried + 1)
         if i.bytes > std.num.min(space, cloud_room()?) { skipped += 1; continue() }
         n.id = new_id()?
         n.name = i.name.clone()
@@ -275,14 +280,17 @@ fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } f
             ""
         } catch { Stop { why } => why }
         if problem == "in use" { continue() }
-        if !problem.is_empty() { return ("blocked", "${i.name}: $problem") }
+        // One item that cannot be verified stays where it is and does not hold up the rest. Several
+        // in a row point to something wrong with iCloud or the disk, so the pass ends there.
+        if !problem.is_empty() { refused.push("${i.name}: $problem"); if refused.len() >= 3 { return ("blocked", refused[2].clone()) }; continue() }
         space = space.saturating_sub(i.bytes)
         n.done += 1
         n.released += i.private
         note_space(h, "", 0, 0)
     }
     if !wanted(h, goal) { return ("met", enough(h)) }
+    if !refused.is_empty() { return ("idle", "Left ${refused[0]}") }
     if skipped > 0 { return ("blocked", "$skipped files do not fit in iCloud") }
     if !q.problems.is_empty() { return ("idle", q.problems[0].clone()) }
-    ("idle", if n.done > 0 { "Moved everything that qualifies" } else { "Nothing is safe to move right now" })
+    ("idle", if n.done < q.items.len() && n.done > 0 { "Moved ${n.done} of ${q.items.len()}. The next check continues" } else if n.done > 0 { "Moved everything that qualifies" } else { "Nothing is safe to move right now" })
 }
