@@ -120,7 +120,7 @@ A few early moves were logged without a checksum. Those files are still in
 ## Development
 
 ```sh
-blood test                                    # rules, safety checks and the window
+blood test                                    # after build.sh: rules, safety checks and the window
 .room-build/room test                         # throwaway files to the real iCloud and back
 sh docs/shot.sh demo 9.8 1320 850 out.png     # render without opening a window
 ```

@@ -27,6 +27,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - run: blood test
       - run: sh build.sh
+      - run: blood test
       - run: .room-build/room help

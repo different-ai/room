@@ -3,4 +3,5 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p .room-build
+"${BLOOD:-blood}" pkg fetch
 "${BLOOD:-blood}" build room.main --release -o .room-build/room
