@@ -1,0 +1,145 @@
+/// Room keeps space free on a Mac. This file is the command line.
+namespace room
+
+const USAGE: str = """
+Room keeps space free on your Mac.
+
+  room                 Open the window
+  room demo            Play the example. Nothing on this Mac is read or moved
+  room status          Free space, goal and folders
+  room plan            What each rule would do now, without doing it
+  room run             Do it once, now
+  room look [folder]   What is using space, watched or not
+  room prompt          Copy a prompt that helps your agent write good settings
+  room try <file>      Preview new settings without using them
+  room use <file>      Switch to new settings, keeping the old ones
+  room moves           Files Room sent to iCloud
+  room deleted         What Room deleted in the last 30 days
+  room back <id>       Bring one back (or: last)
+  room pin <path>      Never touch this. Undo with: room unpin <path>
+  room pause [hours]   Stop acting for a while. Undo with: room resume
+  room on <rule>       Let a rule act. Undo with: room off <rule>
+  room start           Check every five minutes. Undo with: room stop
+  room init [size]     Create settings for this Mac, watching only
+  room test            Send throwaway files to iCloud and back, then clean up
+
+Settings: ~/Library/Application Support/Room/room.json
+"""
+
+fn say(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("$s\n")? } catch { std.sys.IoError { path, .. } => { let _ = path } } }
+fn pad(s: str, n: u64) -> str {
+    let out = s.clone()
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    while count < n { out.push(" "); count += 1 }
+    out
+}
+
+fn status(h: Home) needs { Mac, std.sys.Stdio } fails { Stop } {
+    let goal = parse_size(read_config(h)?.keepFree)?
+    refresh_sizes(h)
+    let free = free_space(h.user)
+    let n = latest(h)
+    let demand = free_on_demand(h.user)
+    say("${size(free)} free${if free >= goal { ", goal reached" } else { ", ${size(goal - free)} short of ${size(goal)}" }}")
+    if demand > free + 5_000_000_000 { say("${size(demand)} counting what macOS clears by itself when an app needs it") }
+    say(if !n.name.is_empty() { "${n.stage}: ${n.name} (${size(n.bytes)})" } else if paused_until(h) > 0 { "Paused" } else if n.note.is_empty() { "No checks yet" } else { n.note.clone() })
+    say(if installed(h) { "Checking every five minutes" } else if running() { "An earlier version of Room is running in the background" } else { "Not running in the background" })
+    let rs = readings(h)
+    if !rs.is_empty() { say("") }
+    for r in rs { say("  ${pad(r.name, 24)} ${if r.used is .Some(u) { "${pad(size(u), 10)} of ${size(r.limit)}${if r.over() > 0 { "   over" } else { "" }}" } else { r.problem.clone() }}") }
+}
+fn plan(h: Home, c: Config) needs { Mac, std.sys.Stdio } fails { Stop } {
+    block_downloads()?
+    let goal = parse_size(c.keepFree)?
+    say("${size(free_space(h.user))} free of a ${size(goal)} goal. This is a preview: nothing moves.\n")
+    let q = queue(h, c, true)
+    let none = Now {}
+    for r in c.rules {
+        if archives(r.id) {
+            let count: u64 = 0
+            let bytes: u64 = 0
+            for i in q.items { if i.rule == r.id { count += 1; bytes += i.private } }
+            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if count == 0 { "nothing qualifies" } else { "$count to iCloud, ${size(bytes)}${if count > r.batch { ", ${r.batch} at a time" } else { "" }}" }}${held(q, r.id)}")
+        } else {
+            let x = clean(h, c, r, goal, false, mut none)
+            say("  ${pad(rule_title(r.id), 24)} ${pad(r.mode, 10)} ${if x.items > 0 { "${x.items} to delete, ${size(x.bytes)}" } else { "nothing qualifies" }}${if x.kept > 0 { " · kept: ${x.reasons()}" } else if !x.note.is_empty() { " · ${x.note}" } else { "" }}")
+        }
+    }
+    if q.conflicts > 0 { say("\n  ${q.conflicts} kept because iCloud already has a file with the same name") }
+    for p in q.problems { say("  $p") }
+}
+/// " · kept: 65 used too recently (29 GB)" for one archive rule.
+fn held(q: Queue, id: str) -> str {
+    let rows: Vec<(str, u64, u64)> = []
+    for k in q.kept { if k.rule == id { if rows.find_index({ x => x.0 == k.why }) is .Some(i) { rows[i].1 += 1; rows[i].2 += k.bytes } else { rows.push((k.why.clone(), 1, k.bytes)) } } }
+    rows.sort_by({ (a: (str, u64, u64), b: (str, u64, u64)) -> std.Ordering => b.2.cmp(a.2) })
+    if rows.is_empty() { "" } else { " · kept: ${std.text.join(["${x.1} ${x.0} (${size(x.2)})" for x in rows], ", ")}" }
+}
+fn list_moves(h: Home) needs { Mac, std.sys.Stdio } {
+    let shown: u64 = 0
+    for m in moves(h) {
+        if !(m.away() || m.state == "restored") { continue() }
+        if shown == 40 { say("  …and earlier ones in the window"); break }
+        say("  ${m.id}  ${std.time.format_date(std.time.civil_from_days(m.at / DAY))}  ${pad(size(m.bytes), 9)} ${pad(if m.state == "restored" { "back" } else { "in iCloud" }, 10)} ${m.folder}/${m.name}")
+        shown += 1
+    }
+    if shown == 0 { say("Room has not moved anything yet.") }
+}
+fn list_deleted(h: Home) needs { Mac, std.sys.Stdio } {
+    let all = deletions(h, 30)
+    for d in all { say("  ${std.time.format_date(std.time.civil_from_days(d.at / DAY))}  ${pad(size(d.bytes), 9)} ${pad(rule_title(d.id), 24)} ${count(d.items)}${if d.id == "colima" { ", shrunk" } else { "" }}") }
+    say(if all.is_empty() { "Room has not deleted anything in the last 30 days." } else { "\nDeleted for good. Each of these can be made or downloaded again." })
+}
+/// Which pin a path stands for: a direct file in Downloads, Desktop or Movies, or a whole project.
+fn pin_target(h: Home, path: str) -> (str, str) needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let full = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail Stop { why: "there is nothing at $path" } }
+    let name = leaf(full)
+    for f in ["Downloads", "Desktop", "Movies"] { if parent(full) == source_of(h, f) { return (f.clone(), name) } }
+    for f in ["Cap", "Ableton"] { if parent(full) == source_of(h, f) { return (f.clone(), "$name.zip") } }
+    fail Stop { why: "Room only moves files directly inside Downloads, Desktop, Movies and project folders" }
+}
+
+fn command(h: Home, args: [str]) needs { Mac, std.tasks.Tasks, std.sys.Stdio } fails { Stop } {
+    let arg = if args.len > 1 { args[1].clone() } else { "" }
+    if args.len > 2 { fail Stop { why: "too many words. See: room help" } }
+    match args[0] {
+        "status" => status(h)?
+        "plan" => plan(h, read_config(h)?)?
+        "try" => plan(h, parse_config(read_text(arg) ?? { fail Stop { why: "cannot read $arg" } })?)?
+        "use" => { use_config(h, arg)?; say("These are your settings now. The old ones are saved next to them. See: room plan") }
+        "prompt" => { let text = advice(h)?; copy_text(text)?; say("Copied. Paste it into Claude Code, Codex, OpenCode or OpenWork.\n"); say(text) }
+        "run" => { run(h)?; status(h)? }
+        "tick" => tick(h)?
+        "look" => look_command(h, arg)?
+        "moves" => list_moves(h)
+        "deleted" => list_deleted(h)
+        "back" => { let m = restore(h, arg)?; say("${m.name} is back in ${h.short(source_of(h, m.folder))} and pinned. iCloud keeps its copy.") }
+        "pin" => { let (f, n) = pin_target(h, arg)?; set_pin(h, f, n, true)?; say("Pinned. Room will leave it alone.") }
+        "unpin" => { let (f, n) = pin_target(h, arg)?; set_pin(h, f, n, false)?; say("Unpinned.") }
+        "pause" => { let hours = if arg.is_empty() { 1 } else { std.num.parse_u64(arg) ?? 0 }; if hours < 1 || hours > 8760 { fail Stop { why: "pause for a number of hours, such as: room pause 3" } }; pause(h, hours)?; say("Paused for $hours h. A file already moving will finish.") }
+        "resume" => { pause(h, 0)?; say("Resumed.") }
+        "on" => { set_rule(h, arg, true)?; say("${rule_title(arg)} may act on its own.") }
+        "off" => { set_rule(h, arg, false)?; say("${rule_title(arg)} will only show up in the plan.") }
+        "start" => { start(h)?; say("Room checks every five minutes, also after a restart.") }
+        "stop" => { stop(h)?; say("Stopped.") }
+        "init" => {
+            if there(config_path(h))? { fail Stop { why: "settings already exist at ${h.short(config_path(h))}" } }
+            make_folder(h.state)?
+            save_config(h, first_config(h, if arg.is_empty() { "100 GB" } else { arg.clone() })?)?
+            say("Created ${h.short(config_path(h))}. Rules start in review. Next: room plan")
+        }
+        "test" => { say("Sending throwaway files to iCloud and back…"); trial(h)?; say("Passed. Test files removed.") }
+        "help" | "--help" | "-h" => say(USAGE)
+        _ => fail Stop { why: "unknown command. See: room help" }
+    }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, Darwin, Cocoa, Materials, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let h = Home.real()
+        if args.is_empty() || args[0] == "demo" { return open_window(h, !args.is_empty()) }
+        if args[0] == "picture" && args.len() == 5 { return picture(h, args[1], args[2], (std.num.parse_f64(args[3]) ?? 1320.0).to_f32(), (std.num.parse_f64(args[4]) ?? 850.0).to_f32()) }
+        try { command(h, args)?; 0 } catch { Stop { why } => { std.sys.Stdio.eprintln("room: $why"); 1 } }
+    }
+}

@@ -1,0 +1,258 @@
+/// Everything Room asks macOS for: file metadata, APFS clones and iCloud Drive.
+namespace room
+
+/// Why Room left something alone. Every engine failure is one of these, in plain words.
+@derive(Show, Eq) pub struct Stop { why: str }
+
+/// What the engine may touch. Nothing here reaches the network except iCloud, git, launchctl and curl.
+bundle Mac = { std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process, std.sys.Random, Darwin, Cocoa }
+
+@derive(Copy) @repr(transparent) struct Obj { priv raw: u64 }
+@derive(Copy) @repr(transparent) struct Class { priv raw: u64 }
+@derive(Copy) @repr(transparent) struct Pool { priv raw: u64 }
+
+/// `struct attrlist`, asking for ATTR_CMN_RETURNED_ATTRS, then a file's private size and extended flags.
+@derive(Copy) @repr(C) struct Attributes { count: u16, reserved: u16 = 0, common: u32, volume: u32 = 0, folder: u32 = 0, file: u32 = 0, fork: u32 }
+/// `struct statfs`: the block size leads, blocks available is the fourth word.
+@derive(Copy) @repr(C) struct Volume { words: [u64; 280] }
+
+shareable extern service Darwin {
+    fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "clonefile"
+    fn getattrlist(path: std.ffi.CStr, wanted: Attributes, mut out: [u8], options: u32) -> i32 = "getattrlist"
+    fn listxattr(path: std.ffi.CStr, mut names: [u8], options: i32) -> i64 = "listxattr"
+    fn getxattr(path: std.ffi.CStr, name: std.ffi.CStr, mut value: [u8], position: u32, options: i32) -> i64 = "getxattr"
+    fn pids(kind: u32, info: u32, path: std.ffi.CStr, flags: u32, mut out: [u8]) -> i32 = "proc_listpidspath"
+    fn set_policy(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np"
+    fn policy(kind: i32, scope: i32) -> i32 = "getiopolicy_np"
+    fn statfs(path: std.ffi.CStr, mut out: Volume) -> i32 = "statfs"
+    fn uid() -> u32 = "getuid"
+}
+
+// NSFileManager.defaultManager and NSURL may be used from any thread.
+shareable extern service Cocoa {
+    fn push() -> Pool = "objc_autoreleasePoolPush"
+    fn pop(p: Pool) = "objc_autoreleasePoolPop"
+    @objc_class("NSFileManager") fn files() -> Class
+    @objc_class("NSURL") fn urls() -> Class
+    @objc_class("NSString") fn strings() -> Class
+    @objc_class("NSArray") fn arrays() -> Class
+    @objc("defaultManager") fn manager(c: Class) -> Obj
+    @objc("stringWithUTF8String:") fn text(c: Class, s: std.ffi.CStr) -> Obj
+    @objc("fileURLWithPath:") fn url(c: Class, s: Obj) -> Obj
+    @objc("arrayWithObject:") fn list(c: Class, s: Obj) -> Obj
+    @objc("isUbiquitousItemAtURL:") fn synced(m: Obj, u: Obj) -> bool
+    @objc("resourceValuesForKeys:error:") fn values(u: Obj, keys: Obj, err: Option<std.ffi.Ptr<u8>>) -> Option<Obj>
+    @objc("objectForKey:") fn get(d: Obj, k: Obj) -> Option<Obj>
+    @objc("boolValue") fn truth(o: Obj) -> bool
+    @objc("unsignedLongLongValue") fn number(o: Obj) -> u64
+    @objc("UTF8String") fn utf8(o: Obj) -> std.ffi.CStr
+    @objc("evictUbiquitousItemAtURL:error:") fn evict(m: Obj, u: Obj, err: Option<std.ffi.Ptr<u8>>) -> bool
+    @objc("startDownloadingUbiquitousItemAtURL:error:") fn download(m: Obj, u: Obj, err: Option<std.ffi.Ptr<u8>>) -> bool
+}
+
+fn c(s: str, f: |std.ffi.CStr| -> i64) -> i64 { provide { std.mem.Arena } { f(std.ffi.CStr.from_str(s) ?? c"") } }
+
+// ---- metadata
+
+@derive(Copy, Eq) enum Kind { File, Folder, Other }
+@derive(Copy, Eq) struct Info {
+    kind: Kind, dev: u64, ino: u64, mode: u16, uid: u32, links: u64, flags: u32
+    size: u64, blocks: u64
+    born: i64, modified: i64, changed: i64, read: i64
+}
+
+fn stamp(t: std.os.Timespec) -> i64 { t.sec * 1_000_000_000 + t.nsec }
+
+/// `lstat`, so a link is never followed. `.None` when nothing is there.
+fn look(path: str) -> Option<Info> needs { std.sys.FsSys } fails { Stop } {
+    let s = std.sys.zero_stat()
+    try { let _ = std.sys.FsSys.lstat(path, mut s)? } catch {
+        std.os.Errno { code } => {
+            if code == 2 || code == 20 { return .None }
+            fail Stop { why: if code == 1 || code == 13 { "access denied" } else { "cannot inspect a file" } }
+        }
+    }
+    let mode = std.sys.stat_mode(s)
+    let kind: Kind = match mode & 0xf000 { 0x8000 => .File, 0x4000 => .Folder, _ => .Other }
+    .Some(Info {
+        kind, mode, dev: std.sys.stat_dev(s), ino: std.sys.stat_ino(s), uid: std.sys.stat_uid(s)
+        links: std.sys.stat_nlink(s), flags: std.sys.stat_flags(s)
+        size: std.num.max(std.sys.stat_size(s), 0).to_u64(), blocks: std.num.max(std.sys.stat_blocks(s), 0).to_u64() * 512
+        born: if std.sys.stat_birth(s) is .Some(t) { stamp(t) } else { 0 }
+        modified: stamp(std.sys.stat_mtime(s)), changed: stamp(std.sys.stat_ctime(s)), read: stamp(std.sys.stat_atime(s))
+    })
+}
+fn info(path: str) -> Info needs { std.sys.FsSys } fails { Stop } {
+    let .Some(i) = look(path)? else { fail Stop { why: "missing" } }
+    i
+}
+fn there(path: str) -> bool needs { std.sys.FsSys } fails { Stop } { look(path)? is .Some(_) }
+/// Newest sign of use. Opening a file counts; listing a folder does not.
+fn Info.used(i: Info) -> i64 {
+    let t = std.num.max(i.born, i.modified)
+    if i.kind == .Folder { t } else { std.num.max(t, i.read) }
+}
+fn Info.identity(i: Info) -> str { "${i.dev}:${i.ino}:${i.size}:${i.modified}:${i.changed}" }
+/// The bytes live only in the cloud. APFS folders have a size but never any blocks of their own.
+fn Info.offline(i: Info) -> bool { i.flags & 0x40000000 != 0 || (i.kind == .File && i.size > 0 && i.blocks == 0) }
+
+/// Names in `path`, without following anything. A name Room cannot spell stops the visit.
+fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let l = try { std.sys.Fs.list_lossless(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { why: if kind is .Denied { "access denied" } else { "cannot list a folder" } }
+    }
+    if !l.invalid.is_empty() { fail Stop { why: "unreadable name" } }
+    [e.name.clone() for e in l.entries]
+}
+/// The real folder at `path`: not a link, not reached through one, and owned by this user.
+fn solid(path: str) needs { std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    let i = info(path)?
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail Stop { why: "unsafe folder" } }
+    if i.kind != .Folder || real != path || i.uid != Darwin.uid() { fail Stop { why: "unsafe folder" } }
+}
+
+/// Bytes that no other file shares. Deleting one of two APFS clones frees nothing, so a cloned file
+/// counts only for the part macOS confirms is its own, and anything unclear counts as zero.
+///
+/// A Time Machine snapshot is different. It also keeps a deleted file's blocks, but only until it
+/// expires, usually within a day. macOS reports private size 0 for every file in a snapshot, so
+/// that number alone would protect the whole disk. See `on_the_way` for the space that is delayed.
+fn private_bytes(path: str, i: Info) -> u64 needs { Darwin } {
+    if i.size == 0 || i.blocks == 0 { return 0 }
+    let wanted = Attributes { count: 5, common: 0x80000000, fork: 0x208 }
+    let out: [u8; 128] = [0u8; 128]
+    if c(path, { p => Darwin.getattrlist(p, wanted, mut out, 0x21).to_i64() }) != 0 { return 0 }
+    let r = std.bytes.Reader.new(out)
+    let len = r.u32_le() ?? 0
+    let _ = r.skip(16)
+    let mask = r.u32_le() ?? 0
+    if len < 40 || mask != 0x208 { return 0 }
+    let private = r.u64_le() ?? 0
+    let flags = r.u64_le() ?? 1
+    // EF_MAY_SHARE_BLOCKS or EF_SHARES_ALL_BLOCKS: this file has been cloned at some point.
+    let most = std.num.min(i.size, i.blocks)
+    if flags & 0x41 == 0 { most } else { std.num.min(private, most) }
+}
+
+/// Room never reads a file that would first have to come back from the cloud, and its own reading
+/// never counts as somebody using a file.
+fn block_downloads() needs { Darwin } fails { Stop } {
+    if Darwin.set_policy(2, 0, 1) != 0 || Darwin.policy(2, 0) != 1 { fail Stop { why: "cannot read without a trace" } }
+    if Darwin.set_policy(3, 0, 1) != 0 || Darwin.policy(3, 0) != 1 { fail Stop { why: "cannot disable downloads" } }
+}
+/// Restoring is the one job that has to read a file while iCloud delivers it.
+fn allow_downloads() needs { Darwin } { let _ = Darwin.set_policy(3, 0, 2) }
+
+fn free_space(path: str) -> u64 needs { Darwin } {
+    let v = Volume { words: [0u64; 280] }
+    if c(path, { p => Darwin.statfs(p, mut v).to_i64() }) != 0 { return 0 }
+    (v.words[0] & 0xffff_ffff) * v.words[3]
+}
+
+/// Free space as Finder counts it: what is empty now plus what macOS clears by itself when an app
+/// needs room, mostly Time Machine snapshots.
+fn free_on_demand(path: str) -> u64 needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    let k = ns("NSURLVolumeAvailableCapacityForImportantUsageKey")
+    let .Some(d) = Cocoa.values(url(path), Cocoa.list(Cocoa.arrays(), k), .None) else { return 0 }
+    if Cocoa.get(d, k) is .Some(v) { Cocoa.number(v) } else { 0 }
+}
+
+/// Another process has `path` open. More than 127 answers, or no answer, also counts as open.
+fn busy(path: str) -> bool needs { Darwin, std.sys.Process } {
+    let out: [u8; 512] = [0u8; 512]
+    let n = c(path) { p => Darwin.pids(1, 0, p, 0, mut out).to_i64() }
+    if n < 0 || n >= 512 { return true }
+    let me = std.sys.Process.pid()
+    let r = std.bytes.Reader.new(out)
+    for _ in 0..n / 4 { if (r.u32_le() ?? 0) != me { return true } }
+    false
+}
+
+fn sha256(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let h = std.crypto.Sha256.new()
+    feed(path, mut h)?
+    std.enc.hex_32(h.finish())
+}
+fn feed(path: str, mut h: std.crypto.Sha256) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let b = std.bytes.Bytes.with_capacity(1 << 20)
+        while std.sys.Fs.read_some_max(fd, mut b, 1 << 20)? > 0 { h.update(b); b.clear() }
+    } catch { std.sys.IoError { .. } => fail Stop { why: "cannot read a file" } }
+}
+fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+fn clone_file(from: str, to: str) needs { Darwin } fails { Stop } {
+    let bad = c(from) { a => c(to) { b => Darwin.clonefile(a, b, 1).to_i64() } }
+    if bad != 0 { fail Stop { why: "cannot copy without overwriting" } }
+}
+/// Rename that refuses to replace anything.
+fn move_exclusive(from: str, to: str) needs { std.sys.FsSys } fails { Stop } {
+    try { let _ = std.sys.FsSys.renamex_np(from, to, 4)? } catch { std.os.Errno { .. } => fail Stop { why: "cannot move without overwriting" } }
+}
+fn unlink(path: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot remove a file" } }
+}
+
+/// Runs a fixed system tool and returns what it printed.
+fn tool(program: str, args: [str], seconds: u64) -> str needs { std.sys.Process } fails { Stop } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, seconds * 1_000_000_000)
+    let o = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot run $program" } }
+    if !(o.status == std.sys.Exit.Code { code: 0 }) { fail Stop { why: "$program refused" } }
+    let std.sys.Output { stdout, .. } = move o
+    stdout
+}
+
+// ---- iCloud Drive
+
+fn ns(s: str) -> Obj needs { Cocoa } { provide { std.mem.Arena } { Cocoa.text(Cocoa.strings(), std.ffi.CStr.from_str(s) ?? c"") } }
+fn url(path: str) -> Obj needs { Cocoa } { Cocoa.url(Cocoa.urls(), ns(path)) }
+
+/// A fresh URL each time: resource values are cached per URL object.
+fn cloud_value(path: str, key: str) -> Option<Obj> needs { Cocoa } {
+    let k = ns("NSURLUbiquitousItem$key")
+    let .Some(d) = Cocoa.values(url(path), Cocoa.list(Cocoa.arrays(), k), .None) else { return .None }
+    Cocoa.get(d, k)
+}
+fn cloud_flag(path: str, key: str) -> Option<bool> needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    if cloud_value(path, key) is .Some(v) { .Some(Cocoa.truth(v)) } else { .None }
+}
+fn cloud_status(path: str) -> str needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    let .Some(v) = cloud_value(path, "DownloadingStatusKey") else { return "" }
+    Cocoa.utf8(v).to_str() ?? ""
+}
+fn synced(path: str) -> bool needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    Cocoa.synced(Cocoa.manager(Cocoa.files()), url(path))
+}
+/// iCloud holds the current version, finished uploading it, and reports no conflict or error.
+fn uploaded(path: str) -> bool needs { Cocoa } {
+    synced(path) && cloud_flag(path, "IsUploadedKey") == Option.Some(true) && cloud_flag(path, "IsUploadingKey") == Option.Some(false)
+        && cloud_flag(path, "HasUnresolvedConflictsKey") == Option.Some(false)
+        && cloud_status(path) == "NSURLUbiquitousItemDownloadingStatusCurrent"
+}
+/// Still in iCloud, no longer on this disk.
+fn cloud_only(path: str) -> bool needs { Cocoa } {
+    cloud_status(path) == "NSURLUbiquitousItemDownloadingStatusNotDownloaded" && cloud_flag(path, "IsUploadedKey") == Option.Some(true)
+        && cloud_flag(path, "HasUnresolvedConflictsKey") == Option.Some(false)
+}
+fn evict(path: str) -> bool needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    Cocoa.evict(Cocoa.manager(Cocoa.files()), url(path), .None)
+}
+fn download(path: str) -> bool needs { Cocoa } {
+    let pool = Cocoa.push()
+    defer Cocoa.pop(pool)
+    Cocoa.download(Cocoa.manager(Cocoa.files()), url(path), .None)
+}

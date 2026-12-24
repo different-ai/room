@@ -1,0 +1,298 @@
+/// Moving files to iCloud Drive and bringing them back.
+///
+/// Out: hash, clone into iCloud, wait for the upload, hash both copies, look again, remove the
+/// original, then release the cloud copy's disk space. Every step is journaled before the next.
+/// Back: pin, download, compare with the journaled hash, clone home without overwriting.
+namespace room
+
+struct Item { rule: str, folder: str, name: str, bytes: u64, private: u64, used: i64, identity: str }
+
+/// What Room is doing at this moment, for the window and `room status`.
+@derive(std.Json) struct Now {
+    at: u64 = 0, pid: u32 = 0, state: str = "", note: str = "", back: bool = false, stage: str = ""
+    id: str = "", name: str = "", folder: str = "", bytes: u64 = 0, done: u64 = 0, count: u64 = 0, released: u64 = 0
+}
+fn tell(h: Home, mut n: Now, state: str, note: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Darwin } fails { Stop } {
+    n.at = now_ms()
+    n.pid = std.sys.Process.pid()
+    n.state = state.clone()
+    n.note = note.clone()
+    save(h.file("now.json"), std.json.encode(n))?
+}
+fn stage(h: Home, mut n: Now, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Darwin } fails { Stop } { n.stage = name.clone(); tell(h, mut n, "working", "")? }
+fn clear_file(mut n: Now) { n.id = ""; n.name = ""; n.folder = ""; n.bytes = 0; n.stage = "" }
+/// The last word Room left. A run that vanished is reported, not shown as moving forever.
+fn latest(h: Home) -> Now needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let n = load<Now>(h.file("now.json")) ?? Now {}
+    if n.state == "working" {
+        let alive = try { std.sys.Process.kill(n.pid.to_u64(), 0)?; true } catch { std.os.Errno { code } => code == 1 }
+        // macOS holds a program still while it asks whether it may open Downloads, Desktop and so on.
+        if alive && n.name.is_empty() && n.at + 120_000 < now_ms() { n.note = "macOS may be asking whether Room can open a folder. Look for a dialog and choose Allow" }
+        if !alive { n.state = "interrupted"; n.note = "The last run was interrupted. Room will check again."; clear_file(mut n) }
+    }
+    n
+}
+
+fn wait_limit(bytes: u64) -> i64 { std.num.min(21_600, 900 + bytes.to_i64() / 250_000) * 1_000_000_000 }
+
+/// Sends one checked file to `Room/<folder>` in iCloud and returns its hash.
+fn send(h: Home, src: str, folder: str, identity: str, mut n: Now) -> str needs { Mac } fails { Stop } {
+    let name = leaf(src)
+    let dir = cloud_of(h, folder)
+    let dst = "$dir/$name"
+    solid(parent(src))?
+    solid(h.cloud)?
+    if !synced(h.cloud) { fail Stop { why: "iCloud Drive is unavailable" } }
+    make_folder(parent(dir))?
+    make_folder(dir)?
+    let fd = try { std.sys.Fs.open(src, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot open the file" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { std.sys.IoError { .. } => fail Stop { why: "in use" } }
+    let first = info(src)?
+    let held = try { std.sys.Fs.stat_fd(fd)?.inode } catch { std.sys.IoError { .. } => 0 }
+    if first.identity() != identity || held != first.ino { fail Stop { why: "changed since it was checked" } }
+    if busy(src) { fail Stop { why: "in use" } }
+    stage(h, mut n, "Checking")?
+    let hash = sha256(src)?
+    let row = Entry { at: "", id: n.id.clone(), event: "", name: name.clone(), folder: folder.clone(), bytes: first.size, hash: hash.clone() }
+    log(h, mut row, "started")?
+    try { clone_file(src, dst)? } catch { Stop { why } => { log(h, mut row, "cancelled")?; fail Stop { why } } }
+    let copy = info(dst)?
+    // Sharing blocks changes the original's ctime. Nothing else may differ.
+    let shared = info(src)?
+    let why = try { deliver(h, src, dst, folder, name, hash, first, shared, copy, mut n, mut row)?; "" } catch { Stop { why } => why }
+    if !why.is_empty() {
+        // The original is untouched, so take back the copy rather than leave a duplicate behind.
+        if (try { info(src)?.identity() == shared.identity() && info(dst)?.ino == copy.ino } catch { Stop { .. } => false }) {
+            unlink(dst)?
+            log(h, mut row, "cancelled")?
+        }
+        fail Stop { why }
+    }
+    stage(h, mut n, "Freeing space")?
+    release(h, dst, mut row)?
+    hash
+}
+fn log(h: Home, mut row: Entry, event: str) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    row.at = std.time.format_rfc3339(std.sys.Clock.wall())
+    row.event = event.clone()
+    record(h, row)?
+}
+/// Everything between the clone and removing the original. Any failure leaves the original in place.
+fn deliver(h: Home, src: str, dst: str, folder: str, name: str, hash: str, first: Info, shared: Info, copy: Info, mut n: Now, mut row: Entry) needs { Mac } fails { Stop } {
+    if shared.ino != first.ino || shared.dev != first.dev || shared.size != first.size || shared.modified != first.modified || shared.links != 1 || shared.flags != first.flags { fail Stop { why: "changed while copying" } }
+    stage(h, mut n, "Uploading")?
+    let deadline = now() + wait_limit(first.size)
+    let delay: i64 = 150
+    while !uploaded(dst) {
+        if now() > deadline { fail Stop { why: "the upload took too long" } }
+        std.sys.Clock.sleep(std.time.millis(delay))
+        delay = std.num.min(2000, delay * 3 / 2)
+    }
+    stage(h, mut n, "Verifying")?
+    if sha256(dst)? != hash || sha256(src)? != hash { fail Stop { why: "the copies do not match" } }
+    solid(parent(dst))?
+    solid(parent(src))?
+    if busy(src) || pinned(h, folder, name) { fail Stop { why: "in use" } }
+    log(h, mut row, "verified")?
+    let last = info(dst)?
+    if last.ino != copy.ino || last.dev != copy.dev || last.size != first.size || last.kind != .File || !uploaded(dst) || info(src)?.identity() != shared.identity() { fail Stop { why: "changed during the upload" } }
+    unlink(src)?
+    log(h, mut row, "moved")?
+}
+/// Gives back the disk space of a copy iCloud already holds, and waits until macOS confirms it.
+fn release(h: Home, dst: str, mut row: Entry) needs { Mac } fails { Stop } {
+    let until = now() + 60_000_000_000
+    while !evict(dst) {
+        if now() > until || !uploaded(dst) { fail Stop { why: "safe in iCloud, but its disk space is not free yet" } }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    while !(cloud_only(dst) && info(dst)?.blocks == 0) {
+        if now() > until { fail Stop { why: "safe in iCloud, but its disk space is not free yet" } }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+    log(h, mut row, if is_project(row.folder) { "stored" } else { "released" })?
+}
+
+/// Downloads a moved file, compares it with the journal and clones it to `dst`.
+fn fetch(h: Home, m: Moved, dst: str, mut n: Now) needs { Mac } fails { Stop } {
+    let src = "${cloud_of(h, m.folder)}/${m.name}"
+    solid(parent(src))?
+    solid(parent(dst))?
+    let i = info(src)?
+    if i.kind != .File || i.links != 1 || i.size != m.bytes { fail Stop { why: "the cloud copy has changed" } }
+    if there(dst)? { fail Stop { why: "a file with that name is already there" } }
+    if m.hash.len() != 64 { fail Stop { why: "there is no checksum for this move. The file is in iCloud Drive/Room" } }
+    allow_downloads()
+    stage(h, mut n, "Downloading")?
+    if !uploaded(src) && !download(src) { fail Stop { why: "iCloud would not start the download" } }
+    let deadline = now() + wait_limit(m.bytes)
+    while !uploaded(src) {
+        if now() > deadline { fail Stop { why: "the download took too long" } }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    stage(h, mut n, "Verifying")?
+    if sha256(src)? != m.hash { fail Stop { why: "the cloud copy does not match its checksum" } }
+    clone_file(src, dst)?
+    if sha256(dst)? != m.hash { fail Stop { why: "the restored copy needs a look" } }
+}
+/// Brings one move back to where it came from and pins it, so Room does not send it away again.
+fn restore(h: Home, id: str) -> Moved needs { Mac } fails { Stop } {
+    let fd = hold(h, "lock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let all = moves(h)
+    let .Some(at) = all.find_index({ m => m.away() && (id == "last" || m.id == id) }) else { fail Stop { why: "no move with that id is waiting in iCloud" } }
+    let m = all.remove(at) ?? { fail Stop { why: "no such move" } }
+    let project = is_project(m.folder)
+    if free_space(h.user) < m.bytes * (if project { 2 } else { 1 }) + 1_000_000_000 { fail Stop { why: "not enough free space to bring it back" } }
+    let n = Now { back: true, id: m.id.clone(), name: m.name.clone(), folder: m.folder.clone(), bytes: m.bytes, count: 1 }
+    let why = try {
+        tell(h, mut n, "working", "Bringing a file back")?
+        set_pin(h, m.folder, m.name, true)?
+        if project { restore_project(h, m, mut n)? } else { fetch(h, m, "${source_of(h, m.folder)}/${m.name}", mut n)? }
+        let row = Entry { at: "", id: m.id.clone(), event: "", name: m.name.clone(), folder: m.folder.clone(), bytes: m.bytes, hash: m.hash.clone() }
+        log(h, mut row, "restored")?
+        ""
+    } catch { Stop { why } => why }
+    let name = n.name.clone()
+    clear_file(mut n)
+    note_space(h, "", 0, 0)
+    if !why.is_empty() { tell(h, mut n, "blocked", "$name stayed in iCloud: $why")?; fail Stop { why } }
+    n.done = 1
+    tell(h, mut n, "idle", "$name is back and pinned")?
+    m
+}
+
+// ---- choosing files
+
+fn has_extension(name: str, list: [str]) -> bool { let l = std.text.ascii_lower_str(name); for e in list { if l.ends_with(e) { return true } }; false }
+
+struct Queue { items: Vec<Item>, conflicts: u64, problems: Vec<str>, kept: Vec<Kept> = [] }
+/// Something a rule looked at and left alone, and why.
+struct Kept { rule: str, why: str, bytes: u64 }
+fn Queue.keep(mut q: Queue, r: Rule, why: str, bytes: u64) { q.kept.push(Kept { rule: r.id.clone(), why: why.clone(), bytes }) }
+/// Direct files one archive rule may move, oldest first.
+fn candidates(h: Home, r: Rule, marked: [str], mut q: Queue) needs { Mac } fails { Stop } {
+    let (folder, kinds, smallest): (str, Vec<str>, u64) = match r.id {
+        "downloads" => ("Downloads", [".mov", ".mp4"], 1)
+        "desktop" => ("Desktop", [".mov"], 50_000_000)
+        _ => ("ZIPs", [".zip"], 50_000_000)
+    }
+    let dir = source_of(h, folder)
+    if synced(dir) { fail Stop { why: "iCloud already manages this folder" } }
+    let cutoff = now() - r.hours.to_i64() * HOUR
+    for name in names(dir)? {
+        if !plain(name) || !has_extension(name, kinds) || !name.starts_with(r.prefix) { continue() }
+        let p = "$dir/$name"
+        let .Some(i) = look(p)? else { continue() }
+        if i.kind != .File || i.size == 0 || i.offline() { continue() }
+        if i.used() >= cutoff { q.keep(r, "used too recently", i.blocks); continue() }
+        if i.links != 1 || protected(h, p, i, marked, false) || pinned(h, folder, name) || synced(p) { q.keep(r, "pinned, tagged or linked", i.blocks); continue() }
+        if there("${cloud_of(h, folder)}/$name")? { q.conflicts += 1; q.keep(r, "same name already in iCloud", i.blocks); continue() }
+        let private = private_bytes(p, i)
+        if private < smallest { q.keep(r, if private == 0 { "shares its space with a copy" } else { "small" }, i.blocks); continue() }
+        if busy(p) { q.keep(r, "in use", i.blocks); continue() }
+        q.items.push(Item { rule: r.id.clone(), folder: folder.clone(), name: name.clone(), bytes: i.size, private, used: i.used(), identity: i.identity() })
+    }
+}
+/// How far a budgeted folder is over its limit. Rules without a budget answer only to free space.
+fn overage(h: Home, c: Config, id: str) -> Option<u64> needs { Mac } {
+    let .Some(j) = job(id) else { return .Some(0) }
+    if j.group.is_empty() { return .None }
+    for w in c.folders {
+        if w.group == Option.Some(j.group.clone()) || (id == "desktop" && w.path == Option.Some("~/Desktop")) {
+            let r = measure(h, w, c)
+            return .Some(r.over())
+        }
+    }
+    .Some(0)
+}
+fn queue(h: Home, c: Config, review: bool) -> Queue needs { Mac } {
+    let q = Queue { items: [], conflicts: 0, problems: [] }
+    let marked = try { pins(h)? } catch { Stop { why } => { q.problems.push(why); return q } }
+    for r in c.rules {
+        if !archives(r.id) || (!review && r.mode != "automatic") { continue() }
+        let first = q.items.len()
+        let problem = try {
+            if r.id == "cap" || r.id == "ableton" { project_candidates(h, r, marked, mut q)? } else { candidates(h, r, marked, mut q)? }
+            ""
+        } catch { Stop { why } => "${rule_title(r.id)}: $why" }
+        if !problem.is_empty() { q.problems.push(problem) }
+        let mine: Vec<Item> = []
+        for _ in first..q.items.len() { if q.items.try_remove(first) is .Some(i) { mine.push(move i) } }
+        mine.sort_by({ (a: Item, b: Item) -> std.Ordering => a.used.cmp(b.used) })
+        // A budgeted folder gives up only what it needs to get back under its limit.
+        let left = overage(h, c, r.id) ?? 0xffff_ffff_ffff
+        let taken: u64 = 0
+        for i in move mine { if left == 0 { break }; left = left.saturating_sub(i.private); taken += 1; q.items.push(move i) }
+    }
+    q
+}
+
+/// iCloud space left, minus the 10 GB Room never uses.
+fn cloud_room() -> u64 needs { std.sys.Process } fails { Stop } {
+    let said = tool("/usr/bin/brctl", ["quota"], 15)?
+    for line in said.lines() { if line.contains(" bytes of quota remaining in personal account") { return (std.num.parse_u64(line.split(" ")[0]) ?? 0).saturating_sub(10_000_000_000) } }
+    fail Stop { why: "cannot read the iCloud quota" }
+}
+
+/// One automatic pass: clean what can be made again, then archive until the goal is met.
+fn run(h: Home) needs { Mac } fails { Stop } {
+    let fd = hold(h, "lock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    block_downloads()?
+    let n = Now {}
+    let c = try { read_config(h)? } catch { Stop { why } => { tell(h, mut n, "blocked", why)?; fail Stop { why } } }
+    let goal = parse_size(c.keepFree)?
+    let outcome = try { pass(h, c, goal, mut n)? } catch { Stop { why } => ("blocked", why) }
+    clear_file(mut n)
+    tell(h, mut n, outcome.0, outcome.1)?
+    note_space(h, "", 0, 0)
+}
+/// Still short of the goal, counting what is already on its way back.
+fn wanted(h: Home, goal: u64) -> bool needs { Mac } { let free = free_space(h.user); free < goal && paused_until(h) == 0 && free + on_the_way(h) < goal }
+fn enough(h: Home) -> str needs { Mac } { let late = on_the_way(h); if late == 0 { "Goal reached" } else { "Enough is cleared. ${size(late)} appears when Time Machine drops its snapshots, within a day" } }
+fn pass(h: Home, c: Config, goal: u64, mut n: Now) -> (str, str) needs { Mac } fails { Stop } {
+    if paused_until(h) > 0 { return ("paused", "Paused") }
+    if free_space(h.user) >= goal { return ("met", "Goal reached") }
+    tell(h, mut n, "working", "Looking for things that can be made again")?
+    let _ = clean_all(h, c, goal, true, mut n)
+    if !wanted(h, goal) { return ("met", enough(h)) }
+    tell(h, mut n, "working", "Looking for files to archive")?
+    let q = queue(h, c, false)
+    n.count = q.items.len()
+    let space = if n.count > 0 { cloud_room()? } else { 0 }
+    let skipped: u64 = 0
+    let refused: Vec<str> = []
+    let sent: Map<str, u64> = Map.new()
+    for i in q.items {
+        if !wanted(h, goal) { break }
+        let live = read_config(h)?
+        let .Some(rule) = live.automatic(i.rule) else { continue() }
+        let tried = sent.lookup(i.rule) ?? 0
+        if pinned(h, i.folder, i.name) || tried >= rule.batch { continue() }
+        sent.insert(i.rule.clone(), tried + 1)
+        if i.bytes > std.num.min(space, cloud_room()?) { skipped += 1; continue() }
+        n.id = new_id()?
+        n.name = i.name.clone()
+        n.folder = i.folder.clone()
+        n.bytes = i.bytes
+        let problem = try {
+            if is_project(i.folder) { send_project(h, i, goal, mut n)? } else { let _ = send(h, "${source_of(h, i.folder)}/${i.name}", i.folder, i.identity, mut n)? }
+            ""
+        } catch { Stop { why } => why }
+        if problem == "in use" { continue() }
+        // One item that cannot be verified stays where it is and does not hold up the rest. Several
+        // in a row point to something wrong with iCloud or the disk, so the pass ends there.
+        if !problem.is_empty() { refused.push("${i.name}: $problem"); if refused.len() >= 3 { return ("blocked", refused[2].clone()) }; continue() }
+        space = space.saturating_sub(i.bytes)
+        n.done += 1
+        n.released += i.private
+        note_space(h, "", 0, 0)
+    }
+    if !wanted(h, goal) { return ("met", enough(h)) }
+    if !refused.is_empty() { return ("idle", "Moved ${n.done} of ${q.items.len()}, more in a few minutes. Left ${refused[0]}") }
+    if skipped > 0 { return ("blocked", "$skipped files do not fit in iCloud") }
+    if !q.problems.is_empty() { return ("idle", q.problems[0].clone()) }
+    ("idle", if n.done < q.items.len() && n.done > 0 { "Moved ${n.done} of ${q.items.len()}. The next check continues" } else if n.done > 0 { "Moved everything that qualifies" } else { "Nothing is safe to move right now" })
+}

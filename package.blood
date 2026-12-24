@@ -1,0 +1,21 @@
+Package {
+    name: "room"
+    entry: "room.main"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: [
+            "clonefile", "getattrlist", "getiopolicy_np", "getuid", "getxattr", "listxattr",
+            "proc_listpidspath", "setiopolicy_np", "statfs", "blood_mac_register_material",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "NSFileManager", "NSURL", "NSString", "NSArray",
+            "defaultManager", "stringWithUTF8String:", "fileURLWithPath:", "arrayWithObject:",
+            "resourceValuesForKeys:error:", "objectForKey:", "boolValue", "UTF8String", "unsignedLongLongValue",
+            "isUbiquitousItemAtURL:", "evictUbiquitousItemAtURL:error:", "startDownloadingUbiquitousItemAtURL:error:",
+        ]
+        macos: Link { frameworks: ["Foundation"] }
+    }
+    deps: [
+        Dep { name: "ui", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/ui/tokens" } }
+    ]
+}

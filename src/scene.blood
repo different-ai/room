@@ -1,0 +1,110 @@
+/// Placing folders in the room and pointing the camera at it. The same numbers drive the shader,
+/// the labels and the pointer, so what you see is what you click.
+namespace room
+
+const WIDE: f32 = 16.0
+const DEEP: f32 = 9.0
+/// Folders stand on the left. The tiled floor on the right is the free-space goal.
+const LOT: ui.Rect = ui.Rect { x: 0.55, y: 0.55, w: 8.7, h: 7.95 }
+/// A folder exactly at its limit reaches this line, which runs around the walls.
+const RAIL: f32 = 1.25
+const HOT: u32 = 0xff5a36
+
+@derive(Copy) struct V3 { x: f32, y: f32, z: f32 }
+@derive(Copy) struct Block { folder: u64, x: f32, z: f32, w: f32, d: f32, y: f32, h: f32, tint: u32, focus: f32, kind: u32 }
+/// `mid` is the middle of the picture in window points and `unit` the points one metre covers.
+@derive(Copy) struct Camera { yaw: f32, pitch: f32, unit: f32, mid_x: f32, mid_y: f32 }
+
+fn ease(t: f32) -> f32 { let s = std.num.clamp(t, 0.0, 1.0); s * s * s * (s * (s * 6.0 - 15.0) + 10.0) }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn Camera.axes(c: Camera) -> (V3, V3, V3) {
+    let (sy, cy, sp, cp) = (std.f32.sin(c.yaw), std.f32.cos(c.yaw), std.f32.sin(c.pitch), std.f32.cos(c.pitch))
+    let back = V3 { x: sy * cp, y: sp, z: cy * cp }
+    let right = V3 { x: cy, y: 0.0, z: -sy }
+    let up = V3 { x: back.y * right.z - back.z * right.y, y: back.z * right.x - back.x * right.z, z: back.x * right.y - back.y * right.x }
+    (right, up, back)
+}
+fn dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn Camera.project(c: Camera, x: f32, y: f32, z: f32) -> (f32, f32) {
+    let (right, up, back) = c.axes()
+    let p = V3 { x: x - WIDE * 0.5, y: y - 1.05, z: z - DEEP * 0.5 }
+    let k = 46.0 / (46.0 - dot(p, back)) * c.unit
+    (c.mid_x + dot(p, right) * k, c.mid_y - dot(p, up) * k)
+}
+/// The block under a window point, nearest first.
+fn Camera.pick(c: Camera, blocks: [Block], px: f32, py: f32) -> Option<u64> {
+    let (right, up, back) = c.axes()
+    let u = (px - c.mid_x) / c.unit
+    let v = -(py - c.mid_y) / c.unit
+    let o = V3 { x: WIDE * 0.5 + back.x * 46.0, y: 1.05 + back.y * 46.0, z: DEEP * 0.5 + back.z * 46.0 }
+    let r = V3 { x: right.x * u + up.x * v - back.x * 46.0, y: right.y * u + up.y * v - back.y * 46.0, z: right.z * u + up.z * v - back.z * 46.0 }
+    let best: Option<u64> = .None
+    let near: f32 = 1.0e9
+    for b in blocks {
+        if b.kind != 0 { continue() }
+        let (ax, bx) = span(o.x, r.x, b.x, b.x + b.w)
+        let (ay, by) = span(o.y, r.y, b.y, b.y + b.h)
+        let (az, bz) = span(o.z, r.z, b.z, b.z + b.d)
+        let a = std.num.max(ax, std.num.max(ay, az))
+        if a < std.num.min(bx, std.num.min(by, bz)) && a < near { near = a; best = .Some(b.folder) }
+    }
+    best
+}
+fn span(o: f32, d: f32, lo: f32, hi: f32) -> (f32, f32) {
+    let k = if std.f32.abs(d) < 0.00001 { 0.00001 } else { d }
+    let (a, b) = ((lo - o) / k, (hi - o) / k)
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Squarified treemap: area is size, and shapes stay close to square.
+fn floor_plan(sizes: [f32], area: ui.Rect) -> Vec<ui.Rect> {
+    let out = [ui.Rect.new(0.0, 0.0, 0.0, 0.0) for _ in 0..sizes.len]
+    let total: f32 = 0.0
+    for s in sizes { total += s }
+    if total <= 0.0 { return out }
+    let k = area.w * area.h / total
+    let left = area
+    let i: u64 = 0
+    while i < sizes.len {
+        let side = std.num.min(left.w, left.h)
+        let sum: f32 = 0.0
+        let n: u64 = 0
+        let worst: f32 = 1.0e9
+        while i + n < sizes.len {
+            let s = sizes[i + n] * k
+            let t = sum + s
+            let depth = t / side
+            let w = std.num.max(depth * depth / std.num.max(s, 0.0001), sizes[i] * k / (depth * depth))
+            if n > 0 && w > worst { break }
+            worst = w; sum = t; n += 1
+        }
+        let depth = sum / side
+        let at: f32 = 0.0
+        for j in i..i + n {
+            let len = sizes[j] * k / std.num.max(depth, 0.0001)
+            out[j] = if left.w >= left.h { ui.Rect.new(left.x, left.y + at, depth, len) } else { ui.Rect.new(left.x + at, left.y, len, depth) }
+            at += len
+        }
+        left = if left.w >= left.h { ui.Rect.new(left.x + depth, left.y, left.w - depth, left.h) } else { ui.Rect.new(left.x, left.y + depth, left.w, left.h - depth) }
+        i += n
+    }
+    out
+}
+/// Full height at the rail means exactly on budget. Past it, every further budget adds a little less.
+fn stand(used: f32, limit: f32) -> f32 {
+    let r = used / std.num.max(limit, 1.0)
+    if r <= 1.0 { std.num.max(r, 0.06) * (RAIL - 0.04) } else { RAIL + 1.9 * (1.0 - 1.0 / (1.0 + (r - 1.0) * 0.62)) + 0.10 }
+}
+const CALM: [u32; 6] = [0xb4c3d1, 0xdcdedf, 0x9db4bd, 0xc6c2d6, 0xc4d1c7, 0x8fa5bd]
+
+fn paint_scene(mut v: ui.View<Msg>, area: ui.Rect, cam: Camera, blocks: [Block], sun: f32, lit: f32, time: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: area, material: SCENE, radius: blocks.len.to_f32(), border_w: 1.0
+        fill: ui.Color { r: sun, g: lit, b: time, a: 1.0 }, border_color: ui.Color { r: cam.yaw, g: cam.pitch, b: cam.unit, a: 1.0 } })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cam.mid_x, cam.mid_y, 1.0, 1.0), material: DATA, fill: ui.Color.from_rgb(0, 1.0) })
+    for b in blocks {
+        let c = ui.Color.from_rgb(b.tint, 1.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(100.0 + b.x, 100.0 + b.z, b.w, b.d), material: DATA, border_w: b.kind.to_f32() + 1.0
+            fill: c, border_color: ui.Color { r: b.y, g: b.h, b: b.focus, a: 1.0 } })
+    }
+}

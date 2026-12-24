@@ -1,0 +1,262 @@
+/// Measuring folders and deciding what is off limits. Metadata only: nothing here opens a file,
+/// follows a link, crosses onto another disk or asks iCloud for a download.
+namespace room
+
+/// Names that belong to a cloud provider or a photo library. Room does not look inside.
+fn provider(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for word in ["icloud", "cloudstorage", "fileprovider", "dropbox", "onedrive", "mobile documents", "google drive", "cloudkit", "screen studio", "screenstudio", "screen-studio", "screen_studio", "screen.studio", ".photoslibrary"] {
+        if p.contains(word) { return true }
+    }
+    false
+}
+fn within(path: str, parent: str) -> bool { path == parent || path.starts_with("$parent/") }
+fn leaf(path: str) -> str { let p = path.split("/"); p[p.len() - 1].clone() }
+fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// A folder on this disk, owned by this user, reached without links or cloud folders.
+fn local_folder(h: Home, path: str) -> bool needs { std.sys.FsSys, Darwin } {
+    if !path.starts_with("/") || path == "/" || provider(path) || within(path, "${h.user}/Desktop") || within(path, "${h.user}/Documents") { return false }
+    try {
+        let dev = info(h.user)?.dev
+        let at = ""
+        let last: u32 = 0
+        let rest = path[1..path.len()].clone()
+        for part in rest.split("/") {
+            if part.is_empty() || part == ".." { return false }
+            at.push("/")
+            at.push(part)
+            let i = info(at)?
+            if i.kind != .Folder || i.dev != dev || i.offline() { return false }
+            last = i.uid
+        }
+        last == Darwin.uid()
+    } catch { Stop { .. } => false }
+}
+/// Folders directly inside `path` that Room may visit.
+fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys, Darwin } {
+    let out: Vec<str> = []
+    let found = try { names(path)? } catch { Stop { .. } => return out }
+    let dev = try { info(path)?.dev } catch { Stop { .. } => return out }
+    for n in found {
+        if provider(n) { continue() }
+        let p = "$path/$n"
+        let i = try { info(p)? } catch { Stop { .. } => continue() }
+        if i.kind == .Folder && i.dev == dev && !i.offline() && i.uid == Darwin.uid() { out.push(move p) }
+    }
+    out
+}
+
+/// `*` matches any run of characters inside one name.
+fn matches(name: str, pattern: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return name == pattern }
+    let last = parts.len() - 1
+    if name.len() + last < pattern.len() || !name.starts_with(parts[0]) || !name.ends_with(parts[last]) { return false }
+    let at = parts[0].len()
+    let end = name.len() - parts[last].len()
+    for i in 1..last {
+        let hit = name[0..end].find_from(parts[i], at) ?? name.len()
+        if hit > end { return false }
+        at = hit + parts[i].len()
+    }
+    at <= end
+}
+fn expand(h: Home, pattern: str) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let full = h.expand(pattern)
+    let paths: Vec<str> = [""]
+    let rest = full[1..full.len()].clone()
+    for part in rest.split("/") {
+        let next: Vec<str> = []
+        for p in paths {
+            if !part.contains("*") { next.push("$p/$part"); continue() }
+            for n in names(p)? { if matches(n, part) { next.push("$p/$n") } }
+        }
+        paths = move next
+    }
+    let out: Vec<str> = []
+    for p in paths { if look(p)? is .Some(i) { if i.kind == .Folder { out.push(p.clone()) } } }
+    out
+}
+
+/// Disk space held under `top`, skipping `except` and counting a hard-linked file once.
+fn weigh(top: str, except: [str], strict: bool, mut seen: std.Set<u64>) -> u64 needs { std.sys.Fs, std.sys.FsSys } fails { Stop } {
+    let dev = info(top)?.dev
+    let total: u64 = 0
+    let todo: Vec<str> = [top.clone()]
+    while !todo.is_empty() {
+        let folder = todo.pop() ?? ""
+        let list = try { names(folder)? } catch { Stop { why } => { if strict || why == "access denied" { fail Stop { why } }; continue() } }
+        for n in list {
+            let p = "$folder/$n"
+            if !strict && (n == ".git" || n == "node_modules" || provider(n) || has(except, p)) { continue() }
+            let .Some(i) = (try { look(p)? } catch { Stop { why } => { if strict { fail Stop { why } }; continue() } }) else { continue() }
+            if i.dev != dev || i.flags & 0x40000000 != 0 { continue() }
+            if i.links > 1 && i.kind == .File { if seen.contains(i.ino) { continue() }; let _ = seen.insert(i.ino) }
+            total += i.blocks
+            if i.kind == .Folder { todo.push(move p) }
+        }
+    }
+    total
+}
+
+// ---- git checkouts and development folders
+
+struct Checkout { path: str, usable: bool }
+fn git(root: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let all: Vec<str> = ["-i", "PATH=/usr/bin:/bin", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"]
+    all.push(root.clone())
+    for a in args { all.push(a.clone()) }
+    tool("/usr/bin/env", all, 30)?
+}
+/// Every registered worktree. Locked, bare or stale ones are protected but never cleaned.
+fn checkouts(h: Home, repo: str) -> Vec<Checkout> needs { std.sys.Process, std.sys.FsSys, Darwin } fails { Stop } {
+    let root = h.expand(repo)
+    if !local_folder(h, root) { fail Stop { why: "not a local repository" } }
+    let out: Vec<Checkout> = []
+    for block in git(root, ["worktree", "list", "--porcelain", "-z"])?.split("\0\0") {
+        let c = Checkout { path: "", usable: true }
+        for field in block.split("\0") {
+            if field.starts_with("worktree ") { c.path = field[9..field.len()].clone() }
+            for bad in ["locked", "bare", "prunable"] { if field == bad || field.starts_with("$bad ") { c.usable = false } }
+        }
+        if !c.path.is_empty() { out.push(move c) }
+    }
+    if !out.any({ c => c.path == root }) { fail Stop { why: "unknown repository" } }
+    out
+}
+fn checkout_ready(h: Home, root: str) -> bool needs { std.sys.FsSys, Darwin } {
+    if !local_folder(h, root) { return false }
+    try { let i = info("$root/.git")?; i.kind != .Other && !i.offline() } catch { Stop { .. } => false }
+}
+fn output_folders(h: Home, root: str) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys, Darwin } {
+    let out: Vec<str> = []
+    if !local_folder(h, root) { return out }
+    if local_folder(h, "$root/evals/results") { out.push("$root/evals/results") }
+    let parents: Vec<str> = [root.clone()]
+    for n in ["apps", "packages", "ee/apps", "ee/packages"] { if local_folder(h, "$root/$n") { for p in folders_in("$root/$n") { parents.push(p.clone()) } } }
+    for p in parents { for f in folders_in(p) { if has(["dist", "out", "target", "build", ".next", ".turbo", "coverage"], leaf(f)) { out.push(f.clone()) } } }
+    out
+}
+/// macOS gives each user a private temporary folder. Anything else is refused.
+fn temp_root(h: Home) -> str needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    let said = tool("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], 5)?
+    let root = try { std.sys.Fs.resolve(said.trim())? } catch { std.sys.IoError { .. } => fail Stop { why: "unknown temporary folder" } }
+    if !root.starts_with("/private/var/folders/") || !root.ends_with("/T") { fail Stop { why: "unknown temporary folder" } }
+    solid(root)?
+    root
+}
+fn group_sources(h: Home, group: str, roots: [Checkout]) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, Darwin } fails { Stop } {
+    let out: Vec<str> = []
+    match group {
+        "outputs" => for c in roots { for p in output_folders(h, c.path) { out.push(p.clone()) } }
+        "claude" => out.push("/private/tmp/claude-${Darwin.uid()}")
+        "opencode" => out.push("${temp_root(h)?}/opencode")
+        "jobs" => for base in [temp_root(h)?, "/private/tmp"] { for p in folders_in(base) { if leaf(p).starts_with("ow-") || leaf(p).starts_with("openwork-") { out.push(p.clone()) } } }
+        "logs" => { out.push("${h.user}/Library/Logs"); out.push("${h.user}/.local/share/opencode/log") }
+        _ => fail Stop { why: "unknown group" }
+    }
+    out
+}
+
+// ---- readings
+
+/// One folder's last measurement. `used` stays empty when Room could not finish looking.
+@derive(std.Json) struct Reading { name: str, used: Option<u64> = .None, limit: u64, at: u64 = 0, problem: str = "" }
+fn Reading.over(r: Reading) -> u64 { (r.used ?? 0).saturating_sub(r.limit) }
+
+fn measure(h: Home, w: Watch, c: Config) -> Reading needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, Darwin } {
+    let limit = parse_size(w.limit) ?? 0
+    try {
+        block_downloads()?
+        let seen: std.Set<u64> = std.Set.new()
+        let total: u64 = 0
+        if w.path is .Some(p) { for top in expand(h, p)? { total += weigh(top, [], true, mut seen)? } }
+        if w.group is .Some(g) {
+            let roots = checkouts(h, c.repo ?? "")?
+            let skip = [r.path.clone() for r in roots]
+            for top in group_sources(h, g, roots)? { if !has(skip, top) && local_folder(h, top) { total += weigh(top, skip, false, mut seen)? } }
+        }
+        Reading { name: w.name.clone(), used: .Some(total), limit, at: now_ms() }
+    } catch { Stop { why } => Reading { name: w.name.clone(), limit, at: now_ms(), problem: why } }
+}
+fn readings(h: Home) -> Vec<Reading> needs { std.sys.Fs } { load<Vec<Reading>>(h.file("readings.json")) ?? [] }
+fn measure_all(h: Home, c: Config) -> Vec<Reading> needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Clock, Darwin } fails { Stop } {
+    let out = [measure(h, w, c) for w in c.folders]
+    save(h.file("readings.json"), std.json.encode(out))?
+    out
+}
+
+// ---- protection
+
+/// Marked, tagged, shared, flagged or pinned: Room leaves it alone.
+fn protected(h: Home, path: str, i: Info, pinned: [str], finder: bool) -> bool needs { Darwin, std.sys.FsSys } {
+    let dev = try { info(h.user)?.dev } catch { Stop { .. } => return true }
+    if i.dev != dev || i.uid != Darwin.uid() { return true }
+    if i.flags != 0 && !(finder && i.flags == 0x8000) { return true }
+    if has(pinned, digest(leaf(path))) || (within(path, h.user) && path != h.user && has(pinned, digest(path[h.user.len() + 1..path.len()]))) { return true }
+    let buf: [u8; 16384] = [0u8; 16384]
+    let n = c(path, { p => Darwin.listxattr(p, mut buf, 1) })
+    if n < 0 { return true }
+    let list = std.text.ascii_lower_str(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+    for word in ["tag", "pin", "icloud", "fileprovider", "ubiquity"] { if list.contains(word) { return true } }
+    if list.contains("finderinfo") {
+        let f: [u8; 32] = [0u8; 32]
+        if c(path, { p => Darwin.getxattr(p, c"com.apple.FinderInfo", mut f, 0, 1) }) != 32 { return true }
+        // Colour labels, aliases and hidden files. Finder hides its own folder icons.
+        let bits = (f[8].to_u32() << 8) | f[9].to_u32()
+        if bits & (if finder { 0x800e } else { 0xc00e }) != 0 { return true }
+    }
+    false
+}
+/// Paths any of this user's processes has open, and every folder above them.
+fn open_paths() -> std.Set<str> needs { std.sys.Process, Darwin } fails { Stop } {
+    // lsof exits 1 when it cannot see some process, so its answer matters more than its status.
+    let c = std.sys.command("/usr/sbin/lsof")
+    for a in ["-nP", "-a", "-u", "${Darwin.uid()}", "-Fn"] { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 60_000_000_000)
+    let o = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => fail Stop { why: "cannot tell which files are in use" } }
+    let out: std.Set<str> = std.Set.new()
+    for line in o.stdout.lines() {
+        if !line.starts_with("n/") { continue() }
+        let p = line[1..line.len()].clone()
+        while p != "/" && !out.contains(p) { let up = parent(p); let _ = out.insert(move p); p = move up }
+    }
+    if out.is_empty() { fail Stop { why: "cannot tell which files are in use" } }
+    out
+}
+fn processes() -> str needs { std.sys.Process } fails { Stop } { tool("/bin/ps", ["-axo", "command="], 10)? }
+/// When the oldest Time Machine snapshot still on this disk was made, or 0 without any.
+fn oldest_snapshot() -> i64 needs { std.sys.Process, std.sys.Clock } {
+    let said = try { tool("/usr/sbin/diskutil", ["apfs", "listSnapshots", "/System/Volumes/Data"], 10)? } catch { Stop { .. } => return 0 }
+    let oldest: i64 = 0
+    for line in said.lines() {
+        let at = line.find("com.apple.TimeMachine.") ?? line.len()
+        if at + 39 > line.len() { continue() }
+        // com.apple.TimeMachine.2026-12-23-125356.local, in local time.
+        let s = line[at + 22..at + 39].clone()
+        let day = try { std.time.days_from_civil(std.time.parse_date(s[0..10].clone())?) } catch { std.Malformed { .. } => continue() }
+        let clock = (std.num.parse_u64(s[11..17]) ?? 0).to_i64()
+        let local = day * DAY + (clock / 10_000 * 3600 + clock / 100 % 100 * 60 + clock % 100) * 1_000_000_000
+        let zone = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: local })? } catch { std.sys.IoError { .. } => 0 }
+        let t = local - zone * 1_000_000_000
+        if oldest == 0 || t < oldest { oldest = t }
+    }
+    oldest
+}
+/// Space Room has already given back that a snapshot is still holding on to. It is counted so Room
+/// stops at the goal instead of clearing more and more while the free number stands still.
+fn on_the_way(h: Home) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let since = oldest_snapshot()
+    if since == 0 { return 0 }
+    let total: u64 = 0
+    for m in moves(h) { if m.state == "released" && m.at > since { total += m.bytes } }
+    for d in deletions(h, 2) { if d.at > since { total += d.bytes } }
+    total
+}
+/// APFS snapshots keep deleted blocks alive, so a changing set makes any estimate meaningless.
+fn snapshots() -> str needs { std.sys.Process } fails { Stop } {
+    let out = ""
+    for line in tool("/usr/sbin/diskutil", ["apfs", "listSnapshots", "/System/Volumes/Data"], 10)?.lines() { if line.contains("+-- ") || line.contains("|-- ") { out.push(line) } }
+    out
+}

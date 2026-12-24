@@ -1,0 +1,240 @@
+/// Finding out what fills a Mac, and turning that into settings that make sense for it.
+namespace room
+
+/// Places that often grow. `kind` says what kind of decision each one needs:
+/// yours (only you can judge), again (can be made or downloaded again), app (let the app do it).
+struct Place { name: str, path: str, kind: str, hint: str }
+fn places() -> Vec<Place> {
+    let list: [(str, str, str, str); 66] = [
+        ("Downloads", "~/Downloads", "yours", "rules: downloads, zips")
+        ("Desktop", "~/Desktop", "yours", "rule: desktop")
+        ("Movies", "~/Movies", "yours", "")
+        ("Music", "~/Music", "yours", "rule: ableton, for Live Recordings")
+        ("Trash", "~/.Trash", "again", "empty it in Finder")
+        ("Cap recordings", "~/Library/Application Support/so.cap.desktop", "yours", "rule: cap")
+        ("iPhone backups", "~/Library/Application Support/MobileSync/Backup", "yours", "delete old ones in Finder")
+        ("Messages", "~/Library/Messages", "yours", "Settings, General, Storage, Messages")
+        ("Mail", "~/Library/Mail", "yours", "")
+        ("Virtual machines (Parallels)", "~/Parallels", "app", "")
+        ("Virtual machines (VirtualBox)", "~/VirtualBox VMs", "app", "")
+        ("Docker Desktop", "~/Library/Containers/com.docker.docker", "app", "docker system df")
+        ("Colima", "~/.colima", "app", "docker system df, then colima ssh -- sudo fstrim -a")
+        ("Lima", "~/.lima", "app", "limactl list")
+        ("OrbStack", "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack", "app", "docker system df")
+        ("Cua", "~/.cua", "app", "")
+        ("Tart", "~/.tart", "app", "tart list")
+        ("Microsandbox", "~/.microsandbox", "app", "")
+        ("Xcode builds", "~/Library/Developer/Xcode/DerivedData", "again", "delete in Xcode, Settings, Locations")
+        ("Xcode archives", "~/Library/Developer/Xcode/Archives", "yours", "Xcode Organizer")
+        ("Xcode device support", "~/Library/Developer/Xcode/iOS DeviceSupport", "again", "")
+        ("iOS simulators", "~/Library/Developer/CoreSimulator", "again", "xcrun simctl delete unavailable")
+        ("Shared simulators", "/Library/Developer/CoreSimulator", "again", "Xcode, Settings, Components")
+        ("Android SDK", "~/Library/Android/sdk", "again", "SDK Manager")
+        ("Android emulators", "~/.android/avd", "app", "Device Manager")
+        ("Gradle", "~/.gradle", "again", "")
+        ("Maven", "~/.m2", "again", "")
+        ("CocoaPods", "~/.cocoapods", "again", "")
+        ("npm cache", "~/.npm", "again", "npm cache verify")
+        ("pnpm store", "~/Library/pnpm", "again", "pnpm store prune")
+        ("Bun cache", "~/.bun", "again", "bun pm cache rm")
+        ("Yarn cache", "~/.yarn", "again", "yarn cache clean")
+        ("Node versions", "~/.nvm", "again", "nvm ls, nvm uninstall")
+        ("Rust packages", "~/.cargo", "again", "")
+        ("Rust toolchains", "~/.rustup", "again", "rustup toolchain list")
+        ("Go packages", "~/go/pkg", "again", "go clean -modcache")
+        ("Conda", "~/.conda", "again", "conda clean --all")
+        ("Tool caches", "~/.cache", "again", "")
+        ("App caches", "~/Library/Caches", "again", "quit the app first")
+        ("Homebrew", "/opt/homebrew", "again", "brew cleanup, brew autoremove")
+        ("Test browsers", "~/.chromium-browser-snapshots", "again", "")
+        ("Ollama models", "~/.ollama", "again", "ollama list, ollama rm")
+        ("LM Studio models", "~/.lmstudio", "again", "")
+        ("DiffusionBee", "~/.diffusionbee", "again", "rule: diffusion, for the original models")
+        ("Screenpipe", "~/.screenpipe", "yours", "a screen recording archive")
+        ("Trail", "~/Library/Application Support/Trail", "yours", "")
+        ("Claude Code", "~/.claude", "yours", "old transcripts")
+        ("Codex", "~/.codex", "yours", "old sessions")
+        ("Claude app", "~/Library/Application Support/Claude", "app", "")
+        ("Cursor", "~/Library/Application Support/Cursor", "app", "")
+        ("Cursor extensions", "~/.cursor", "app", "")
+        ("VS Code", "~/Library/Application Support/Code", "app", "")
+        ("OpenCode", "~/.local/share/opencode", "yours", "sessions and worktrees")
+        ("OpenWork", "~/.openwork", "app", "")
+        ("Chrome", "~/Library/Application Support/Google/Chrome", "app", "Chrome settings, Privacy")
+        ("Arc", "~/Library/Application Support/Arc", "app", "")
+        ("Brave", "~/Library/Application Support/BraveSoftware", "app", "")
+        ("Slack", "~/Library/Application Support/Slack", "app", "Help, Troubleshooting, Clear Cache")
+        ("Notion", "~/Library/Application Support/Notion", "app", "")
+        ("Telegram", "~/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram", "app", "Telegram settings, Data and Storage")
+        ("WhatsApp", "~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared", "app", "WhatsApp settings, Storage")
+        ("Spotify", "~/Library/Application Support/Spotify", "again", "Spotify settings, Storage")
+        ("Steam", "~/Library/Application Support/Steam", "app", "")
+        ("Applications", "/Applications", "yours", "remove apps you don't use")
+        ("Temporary files", "/private/tmp", "again", "")
+        ("Logs", "~/Library/Logs", "again", "rule: rotated")
+    ]
+    [Place { name: p.0.clone(), path: p.1.clone(), kind: p.2.clone(), hint: p.3.clone() } for p in list]
+}
+
+/// Disk space under a folder, counting what it can and noting what it may not see.
+///
+/// `own` is what deleting the folder would really give back: clones, hard links and snapshots share
+/// their blocks with something else. `packages` is the part of `own` inside node_modules.
+@derive(Copy) struct Weight { all: u64 = 0, own: u64 = 0, packages: u64 = 0, whole: bool = true }
+fn size_up(top: str, until: i64) -> Weight needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock, Darwin } {
+    let dev = try { info(top)?.dev } catch { Stop { .. } => return Weight { whole: false } }
+    let w = Weight {}
+    let seen: std.Set<u64> = std.Set.new()
+    let todo: Vec<str> = [top.clone()]
+    while next(mut todo) is .Some(folder) {
+        if now() > until { w.whole = false; return w }
+        let list = try { std.sys.Fs.list_lossless(folder)? } catch { std.sys.IoError { .. } => { w.whole = false; continue() } }
+        for e in list.entries {
+            if provider(e.name) { w.whole = false; continue() }
+            let p = "$folder/${e.name}"
+            let i = try { info(p)? } catch { Stop { .. } => { w.whole = false; continue() } }
+            if i.dev != dev || i.flags & 0x40000000 != 0 { continue() }
+            if i.links > 1 && i.kind == .File { if seen.contains(i.ino) { continue() }; let _ = seen.insert(i.ino) }
+            w.all += i.blocks
+            if i.kind == .File && i.links == 1 { let own = private_bytes(p, i); w.own += own; if p.contains("/node_modules/") { w.packages += own } }
+            if i.kind == .Folder { todo.push(move p) }
+        }
+    }
+    w
+}
+@derive(std.Json) struct Found { name: str, path: str, kind: str, hint: str, bytes: u64, own: u64, whole: bool }
+fn surveyed(h: Home) -> Vec<Found> needs { std.sys.Fs } { load<Vec<Found>>(h.file("survey.json")) ?? [] }
+const TREES: str = "Extra Git checkouts"
+/// Sizes every known place. `deep` also sizes each Git checkout, which can take minutes.
+fn survey(h: Home, deep: bool) -> Vec<Found> needs { Mac, std.tasks.Tasks } fails { Stop } {
+    block_downloads()?
+    let until = now() + 240 * 1_000_000_000
+    let list: Vec<Place> = []
+    for p in places() { if there(h.expand(p.path)) ?? false { list.push(Place { name: p.name.clone(), path: p.path.clone(), kind: p.kind.clone(), hint: p.hint.clone() }) } }
+    let out = std.tasks.par_map(list, { p => { let w = size_up(h.expand(p.path), until); Found { name: p.name.clone(), path: p.path.clone(), kind: p.kind.clone(), hint: p.hint.clone(), bytes: w.all, own: w.own, whole: w.whole } } })
+    let repo = try { read_config(h)?.repo ?? "" } catch { Stop { .. } => "" }
+    if deep && !repo.is_empty() {
+        let trees = look_checkouts(h, repo, "origin/HEAD")?
+        let main = h.short(h.expand(repo))
+        let (n, own, idle, idle_own): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for t in trees { if t.path != main { n += 1; own += t.own; if t.idle >= 7 { idle += 1; idle_own += t.own } } }
+        out.push(Found { name: TREES, path: repo.clone(), kind: "yours", hint: "$n worktrees. $idle untouched for 7 days or more, ${size(idle_own)}. rule: checkouts", bytes: own, own, whole: false })
+    } else { for f in surveyed(h) { if f.name == TREES { out.push(Found { name: TREES, path: f.path.clone(), kind: f.kind.clone(), hint: f.hint.clone(), bytes: f.bytes, own: f.own, whole: f.whole }) } } }
+    out.sort_by({ (a: Found, b: Found) -> std.Ordering => b.bytes.cmp(a.bytes) })
+    save(h.file("survey.json"), std.json.encode(out))?
+    out
+}
+fn look_command(h: Home, path: str) needs { Mac, std.tasks.Tasks, std.sys.Stdio } fails { Stop } {
+    if !path.is_empty() {
+        // One level down inside a folder the person named.
+        block_downloads()?
+        let top = try { std.sys.Fs.resolve(h.expand(path))? } catch { std.sys.IoError { .. } => fail Stop { why: "there is nothing at $path" } }
+        if provider(top) || synced(top) { fail Stop { why: "Room does not look inside cloud folders" } }
+        let rows: Vec<Found> = []
+        let until = now() + 120 * 1_000_000_000
+        for n in names(top)? {
+            let p = "$top/$n"
+            let i = info(p)?
+            if provider(n) || i.offline() { continue() }
+            let w = if i.kind == .Folder { size_up(p, until) } else { Weight { all: i.blocks, own: private_bytes(p, i) } }
+            rows.push(Found { name: n.clone(), path: p, kind: "", hint: "", bytes: w.all, own: w.own, whole: w.whole })
+        }
+        rows.sort_by({ (a: Found, b: Found) -> std.Ordering => b.bytes.cmp(a.bytes) })
+        for i in 0..std.num.min(rows.len(), 20) { say("  ${pad(size(rows[i].bytes), 10)} ${pad(size(rows[i].own), 10)} ${rows[i].name}${if rows[i].whole { "" } else { "  (at least)" }}") }
+        return
+    }
+    say("Measuring. With many Git checkouts this can take a few minutes.\n")
+    let list = survey(h, true)?
+    let total: u64 = 0
+    for f in list { total += f.bytes; if f.bytes >= 1_000_000_000 { say("  ${pad("${size(f.bytes)}${if f.whole { "" } else { "+" }}", 10)} ${pad(size(f.own), 10)} ${pad(f.name, 30)} ${pad(f.kind, 6)} ${f.hint}") } }
+    say("\n  ${size(total)} in the places Room knows. + means part of it could not be read.")
+}
+
+/// One Git checkout: how big, how long untouched, and what stands in the way of clearing it.
+@derive(std.Json) struct CheckoutSize { path: str, all: u64, own: u64, packages: u64, idle: u64, state: str }
+fn checkout_state(root: str, repo: str, base: str, s: Scene) -> (u64, str) needs { Mac } {
+    try {
+        let index = git(root, ["rev-parse", "--git-path", "index"])?.trim().clone()
+        let at = if index.starts_with("/") { index } else { "$root/$index" }
+        let last = std.num.max(info(at)?.modified, info(root)?.modified)
+        let idle = (std.num.max(now() - last, 0) / DAY).to_u64()
+        if root == repo { return (idle, "main checkout") }
+        if !s.quiet(root) { return (idle, "in use") }
+        if !git(root, ["status", "--porcelain=v1", "--untracked-files=normal"])?.is_empty() { return (idle, "unsaved work") }
+        let merged = try { let _ = git(repo, ["merge-base", "--is-ancestor", git(root, ["rev-parse", "HEAD"])?.trim().clone(), base.clone()])?; true } catch { Stop { .. } => false }
+        (idle, if merged { "merged" } else { "not merged" })
+    } catch { Stop { .. } => (0, "unreadable") }
+}
+fn look_checkouts(h: Home, repo: str, base: str) -> Vec<CheckoutSize> needs { Mac, std.tasks.Tasks } fails { Stop } {
+    block_downloads()?
+    let roots = checkouts(h, repo)?
+    let s = Scene { roots: [], open: open_paths()?, running: processes()?, marked: [], cutoff: 0 }
+    let main = h.expand(repo)
+    let until = now() + 400 * 1_000_000_000
+    let here = [c.path.clone() for c in roots if c.usable && checkout_ready(h, c.path)]
+    let out = std.tasks.par_map(here, { p => { let w = size_up(p, until); let (idle, state) = checkout_state(p, main, base, s); CheckoutSize { path: h.short(p), all: w.all, own: w.own, packages: w.packages, idle, state } } })
+    out.sort_by({ (a: CheckoutSize, b: CheckoutSize) -> std.Ordering => b.own.cmp(a.own) })
+    out
+}
+
+fn copy_text(text: str) needs { std.sys.Process } fails { Stop } {
+    try {
+        let child = std.sys.spawn_stdin(std.sys.command("/usr/bin/pbcopy"))?
+        try { child.write_all(text)? } catch { e => { (move child).abort(); fail e } }
+        let _ = (move child).close_exit()?
+    } catch { _ => fail Stop { why: "cannot reach the clipboard" } }
+}
+/// A prompt with the facts an agent needs and the questions only the person can answer. It holds
+/// folder names, sizes and settings, and no names of files.
+fn advice(h: Home) -> str needs { Mac, std.tasks.Tasks } fails { Stop } {
+    let list = surveyed(h)
+    if list.is_empty() { list = survey(h, false)? }
+    let me = h.short(try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "room" })
+    let c = try { read_config(h)? } catch { Stop { .. } => first_config(h, "100 GB")? }
+    let table = ""
+    for f in list { if f.bytes >= 1_000_000_000 { table.push("| ${f.name} | ${f.path} | ${size(f.bytes)} | ${size(f.own)} | ${match f.kind { "yours" => "only I can judge", "app" => "managed by its app", _ => "can be made again" }} | ${f.hint} |\n") } }
+    let rules = ""
+    for j in jobs() { rules.push("- `${j.id}`: ${j.detail} Minimum ${j.floor} hours.${if j.group.is_empty() { "" } else { " Needs a folder budget and only acts while it is exceeded." }}\n") }
+    let goal = c.keepFree.clone()
+    let now_json = try { std.json.format_pretty(std.json.encode(c))? } catch { std.json.Bad { .. } => "" }
+    """
+Help me write good settings for Room, a tool that keeps space free on my Mac.
+Work on this Mac. Don't move or delete anything yourself, and don't change my settings until I say yes.
+
+## Where I am
+- Free now: ${size(free_space(h.user))}. Goal: $goal.
+- macOS says ${size(free_on_demand(h.user))} would be available on demand. The difference is mostly Time Machine snapshots, which clear within about a day.
+
+## What uses space
+"Gives back" is what deleting it would free. The rest is shared with other files.
+
+| What | Where | Size | Gives back | Who decides | Hint |
+|---|---|---|---|---|---|
+$table
+To look one level deeper into a folder, run `$me look <folder>`. It reads sizes only. Don't scan my whole home folder or iCloud Drive with other tools, because that can download cloud files.
+
+## What Room can do
+$rules
+Room can't act on any other folder. For the rest, suggest the app's own cleanup and let me run it.
+
+## Ask me first
+Ask these together, in plain words, with the sizes above and your suggestion for each:
+1. How much space do I really need free, and for what?
+2. Which big folders are work I need on this Mac, and which could live in iCloud?
+3. After how many days without a change may an extra Git checkout go? Its branch and commits stay. If the plan keeps many for "ignored files that exist only there", check which files those are and ask me which ones are generated. List those under `remade`, as exact paths inside the repo. Never list secrets, test results or anything I didn't confirm.
+4. Which apps, models, emulators or virtual machines in the list do I no longer use?
+5. Which rules may act on their own, and which should only show up in the plan?
+
+## Then
+1. Write a complete draft to a new file outside my settings folder. Start from my settings below. Keep rules I already approved as they are unless I say otherwise, and add new ones as "review".
+2. Give each large folder that keeps growing a budget a little under its size today. A budget only measures. Each folder needs a `name`, a `limit` such as "20 GB", and a `path` or a `group` (outputs, claude, opencode, jobs, logs). Budgets can't overlap.
+3. Run `$me try <draft>` and fix what it reports.
+4. Show me what each rule would free now, what is left for me to do by hand with sizes, and whether all of it reaches the goal. Say so plainly if it doesn't.
+5. When I agree, run `$me use <draft>`. My old settings are kept.
+
+## My settings now
+```json
+$now_json
+```
+"""
+}

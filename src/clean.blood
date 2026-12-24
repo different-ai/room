@@ -1,0 +1,318 @@
+/// Deleting things that can be made again. Each rule finds its own fixed targets from scratch; no
+/// path is ever taken from settings, a preview or an earlier run.
+///
+/// A target is listed, checked, renamed out of the way, listed again and compared. Only then are
+/// the listed files removed one at a time. If anything differs it goes back where it was.
+namespace room
+
+@derive(std.Json) struct Report { id: str, items: u64 = 0, bytes: u64 = 0, kept: u64 = 0, why: Vec<str> = [], note: str = "", at: u64 = 0, applied: bool = false, hours: u64 = 0 }
+struct Target { site: str, path: str }
+/// What one rule knows while it works.
+struct Scene { roots: Vec<Checkout>, open: std.Set<str>, running: str, marked: Vec<str>, cutoff: i64 }
+
+fn look_around(h: Home, c: Config, hours: u64) -> Scene needs { Mac } fails { Stop } {
+    Scene { roots: if c.repo is .Some(r) { checkouts(h, r)? } else { [] }, open: open_paths()?, running: processes()?, marked: pins(h)?, cutoff: now() - hours.to_i64() * HOUR }
+}
+fn Scene.quiet(s: Scene, path: str) -> bool { !s.open.contains(path) && !s.running.contains(path) }
+
+const CACHES: [str; 4] = ["Default/Cache", "Default/Code Cache", "optimization_guide_model_store", "component_crx_cache"]
+struct Model { name: str, sha: str, url: str }
+fn whisper() -> Vec<Model> { [Model { name: m.0.clone(), sha: m.1.clone(), url: "https://openaipublic.azureedge.net/main/whisper/models/${m.1}/${m.0}" } for m in [
+    ("small.pt", "9ecf779972d90ba49c06d968637d720dd632c55bbf19d441fb42bf17a411e794")
+    ("small.en.pt", "f953ad0fd29cacd07d5a9eda5624af0f6bcf2258be67c92b79389873d91e0872")
+    ("tiny.en.pt", "d3dd57d32accea0b295c96e26691aa14d8822fac7d9d27d5dc00b4ca2826dd03")
+]] }
+fn diffusion() -> Vec<Model> { [Model { name: m.0.clone(), sha: m.2.clone(), url: "https://huggingface.co/divamgupta/stable_diffusion_mps/resolve/main/combined_weights_${m.1}_mps" } for m in [
+    ("mps_sd15_bins", "sd15", "ef7ea10282cd37daa1a78554a8fa1897e794aa6e753db5f769c8f61bf342a90a")
+    ("mps_sd_bins_inpaint15", "inpaint15", "f2e6fd0f3993b00354a4f802cbcf6de4eef401a6a3eb781393355d84e4090842")
+]] }
+
+fn is_file(h: Home, p: str) -> bool needs { std.sys.FsSys, Darwin } {
+    try { let i = info(p)?; i.kind == .File && i.links == 1 && i.uid == Darwin.uid() && !i.offline() && i.flags & 0x800000 == 0 && !provider(leaf(p)) && i.dev == info(h.user)?.dev } catch { Stop { .. } => false }
+}
+fn all_digits(s: str) -> bool { for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; !s.is_empty() }
+/// `name.log.3`, `name.log.old.3` or either with `.gz`. Current logs never match.
+fn rotated(name: str) -> bool {
+    let n = if name.ends_with(".gz") { name[0..name.len() - 3].clone() } else { name.clone() }
+    let parts = n.split(".")
+    if parts.len() < 3 || !all_digits(parts[parts.len() - 1]) || parts[parts.len() - 1].starts_with("0") { return false }
+    let at = parts.len() - 2
+    parts[at] == "log" || (parts[at] == "old" && at > 1 && parts[at - 1] == "log")
+}
+/// A numbered picture such as `frame_00012.png`.
+fn frame(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for e in [".png", ".jpg", ".jpeg"] {
+        if !n.ends_with(e) || n.len() < e.len() + 3 { continue() }
+        let end = n.len() - e.len()
+        let ok = true
+        for i in end - 3..end { if n.byte(i) < '0' || n.byte(i) > '9' { ok = false } }
+        return ok
+    }
+    false
+}
+
+fn targets(h: Home, id: str, s: Scene) -> Vec<Target> needs { Mac } fails { Stop } {
+    let out: Vec<Target> = []
+    match id {
+        "browser" => for c in s.roots {
+            let base = "${c.path}/evals/results/.surfaces"
+            if !c.usable || !checkout_ready(h, c.path) || !local_folder(h, base) || !tracked_nothing(c.path, "evals/results/.surfaces/") { continue() }
+            for run in folders_in(base) {
+                if !all_digits(leaf(run)) || process_alive(leaf(run)) { continue() }
+                for surface in folders_in(run) {
+                    let site = "$surface/chrome-profile"
+                    if !local_folder(h, site) { continue() }
+                    for part in CACHES { if kind_is("$site/$part", .Folder) { out.push(Target { site: site.clone(), path: "$site/$part" }) } }
+                }
+            }
+        }
+        "checkouts" => for c in s.roots { if c.usable { out.push(Target { site: c.path.clone(), path: c.path.clone() }) } }
+        "temp" => for p in folders_in("${temp_root(h)?}/opencode") { out.push(Target { site: p.clone(), path: p.clone() }) }
+        "whisper" => for m in whisper() { let p = "${h.user}/.cache/whisper/${m.name}"; if is_file(h, p) { out.push(Target { site: p.clone(), path: p }) } }
+        "diffusion" => for m in diffusion() { let p = "${h.user}/.diffusionbee/downloads/${m.name}"; if local_folder(h, p) { out.push(Target { site: p.clone(), path: p }) } }
+        "buildcache" => for c in s.roots {
+            if !c.usable || !checkout_ready(h, c.path) { continue() }
+            for f in output_folders(h, c.path) { if has([".next", ".turbo"], leaf(f)) && local_folder(h, "$f/cache") { out.push(Target { site: c.path.clone(), path: "$f/cache" }) } }
+        }
+        "bundles" => for job in group_sources(h, "jobs", s.roots)? {
+            if !(leaf(job).starts_with("openwork-cloud-") || leaf(job).starts_with("ow-cloud-")) { continue() }
+            for run in folders_in(job) { if leaf(run).len() == 18 && leaf(run).starts_with("local-cloud-") && is_file(h, "$run/chat-host/index.js") { out.push(Target { site: job.clone(), path: "$run/chat-host/index.js" }) } }
+        }
+        "scratchcache" => for base in group_sources(h, "claude", s.roots)? {
+            for w in folders_in(base) { for session in folders_in(w) {
+                let pad = "$session/scratchpad"
+                if leaf(session).len() != 36 || !local_folder(h, pad) { continue() }
+                for profile in folders_in(pad) {
+                    if !leaf(profile).starts_with("chrome-") || !is_file(h, "$profile/Local State") { continue() }
+                    for part in ["Default/Cache", "Default/Code Cache"] { if local_folder(h, "$profile/$part") { out.push(Target { site: pad.clone(), path: "$profile/$part" }) } }
+                }
+            } }
+        }
+        "frames" => for run in folders_in("${temp_root(h)?}/opencode") {
+            let todo: Vec<str> = [run.clone()]
+            while next(mut todo) is .Some(f) {
+                if s.roots.any({ c => c.path == f }) || there("$f/.git")? || leaf(f).starts_with("node_modules") { continue() }
+                if leaf(f) == "frames" { if is_file(h, "$f/.room-disposable-frames") { out.push(Target { site: run.clone(), path: move f }) } } else if f.split("/").len() < run.split("/").len() + 7 { for p in folders_in(f) { todo.push(p.clone()) } }
+            }
+        }
+        "rotated" => for dir in ["Library/Logs/OpenWork", "Library/Logs/Claude", ".local/share/opencode/log"] {
+            let d = "${h.user}/$dir"
+            if local_folder(h, d) { for n in names(d)? { if rotated(n) && is_file(h, "$d/$n") { out.push(Target { site: "$d/$n", path: "$d/$n" }) } } }
+        }
+        _ => {}
+    }
+    out
+}
+/// Ignored folders any build can make again. Anything else ignored, such as `.env` or test results,
+/// exists only here and keeps its checkout.
+const REMADE: [str; 15] = ["node_modules", "dist", "out", "target", "build", ".next", ".turbo", "coverage", ".cache", ".vite", ".DS_Store", ".blood", "__pycache__", ".pnpm-store", "tsconfig.tsbuildinfo"]
+/// A worktree can go when Git could rebuild it exactly: a branch holds every commit, nothing is
+/// changed, new or ignored beyond build output, and nobody has touched it since the cutoff.
+///
+/// `remade` holds the paths a person has named as generated in this repository.
+fn spare_checkout(h: Home, root: str, main: str, remade: [str], s: Scene) needs { Mac } fails { Stop } {
+    if root == main { fail Stop { why: "main checkout" } }
+    if !checkout_ready(h, root) || info("$root/.git")?.kind != .File { fail Stop { why: "not a worktree" } }
+    if !s.quiet(root) { fail Stop { why: "in use" } }
+    if protected(h, root, info(root)?, s.marked, false) || there("$root/.room-pin")? || there("$root/.keep")? { fail Stop { why: "protected" } }
+    if s.roots.any({ c => c.path != root && within(c.path, root) }) { fail Stop { why: "nested checkout" } }
+    if git(root, ["rev-parse", "--show-toplevel"])?.trim() != root { fail Stop { why: "not a worktree" } }
+    try { let _ = git(root, ["symbolic-ref", "-q", "HEAD"])? } catch { Stop { .. } => fail Stop { why: "not on a branch" } }
+    for e in git(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal", "--ignore-submodules=none"])?.split("\0") {
+        if e.is_empty() { continue() }
+        if !e.starts_with("!! ") { fail Stop { why: "unsaved work" } }
+        let rel = e[3..if e.ends_with("/") { e.len() - 1 } else { e.len() }].clone()
+        if !has(REMADE, leaf(rel)) && !has(remade, rel) { fail Stop { why: "ignored files that exist only there" } }
+    }
+    let index = git(root, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?.trim().clone()
+    if std.num.max(info(index)?.modified, info(root)?.used()) >= s.cutoff { fail Stop { why: "recent" } }
+    // Any newer file inside means someone, or something, still works here.
+    let todo: Vec<str> = [root.clone()]
+    while next(mut todo) is .Some(dir) {
+        for n in names(dir)? {
+            let p = "$dir/$n"
+            if has(REMADE, n) || n == ".git" || has(remade, p[root.len() + 1..p.len()].clone()) { continue() }
+            let i = info(p)?
+            if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } }
+            if i.kind == .Folder { todo.push(move p) }
+        }
+    }
+}
+/// Git does the removing, without force, so its own checks have the last word.
+fn remove_checkout(h: Home, c: Config, root: str, hours: u64, goal: u64) needs { Mac } fails { Stop } {
+    let s = look_around(h, c, hours)?
+    let main = h.expand(c.repo ?? "")
+    if !s.roots.any({ x => x.path == root && x.usable }) { fail Stop { why: "changed" } }
+    spare_checkout(h, root, main, c.remade, s)?
+    if read_config(h)?.automatic("checkouts").is_none() || !wanted(h, goal) { fail Stop { why: "no longer needed" } }
+    let branch = git(root, ["symbolic-ref", "HEAD"])?.trim().clone()
+    let tip = git(root, ["rev-parse", "HEAD"])?.trim().clone()
+    let _ = tool("/usr/bin/git", ["-C", main.clone(), "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--", root.clone()], 900)?
+    if git(main, ["rev-parse", branch])?.trim() != tip { fail Stop { why: "the branch moved while its checkout was removed" } }
+}
+fn process_alive(pid: str) -> bool needs { std.sys.Process } { try { std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)?; true } catch { std.os.Errno { code } => code != 3 } }
+fn tracked_nothing(root: str, rel: str) -> bool needs { std.sys.Process } { try { git(root, ["rev-parse", "--show-toplevel"])?.trim() == root && git(root, ["ls-files", "-z", "--", rel.clone()])?.is_empty() } catch { Stop { .. } => false } }
+
+/// The checks that make a target this rule's business and nobody else's.
+fn verify(h: Home, id: str, t: Target, s: Scene) needs { Mac } fails { Stop } {
+    if !s.quiet(t.site) || !s.quiet(t.path) { fail Stop { why: "in use" } }
+    if !local_folder(h, parent(t.path)) { fail Stop { why: "redirected" } }
+    if id == "buildcache" {
+        let rel = t.path[t.site.len() + 1..t.path.len()].clone()
+        if !s.roots.any({ c => c.path == t.site && c.usable }) || !tracked_nothing(t.site, rel) || git(t.site, ["check-ignore", "--", rel.clone()])?.is_empty() { fail Stop { why: "not an ignored cache" } }
+        if s.roots.any({ c => within(c.path, t.path) || (c.path != t.site && within(t.path, c.path) && within(c.path, t.site)) }) { fail Stop { why: "nested checkout" } }
+    } else if id != "browser" && s.roots.any({ c => within(c.path, t.site) || within(t.site, c.path) }) { fail Stop { why: "registered checkout" } }
+    // Anything that marks a job, database or checkout protects what is inside it.
+    let at = parent(t.path)
+    while within(at, t.site) {
+        for n in [".room-pin", ".keep", "mysql.ibd", "PG_VERSION"] { if there("$at/$n")? { fail Stop { why: "protected" } } }
+        if at != t.site && there("$at/.git")? { fail Stop { why: "working copy" } }
+        if protected(h, at, info(at)?, s.marked, false) { fail Stop { why: "protected" } }
+        at = parent(at)
+    }
+    if has(["temp", "bundles", "scratchcache", "frames"], id) { let i = info(t.site)?; if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } } }
+    match id {
+        "temp" => for n in [".git", ".hg", ".svn", "src", "package.json", "Cargo.toml"] { if there("${t.path}/$n")? { fail Stop { why: "working copy" } } }
+        "browser" => {
+            // The files a browser always touches settle most cases without reading the whole profile.
+            for n in ["Local State", "Default", "Default/Preferences"] { if look("${t.site}/$n")? is .Some(i) { if std.num.max(i.born, i.modified) >= s.cutoff { fail Stop { why: "recent" } } } }
+            let _ = walk(h, t.site, s.cutoff, .Look, s.marked)?
+        }
+        "bundles" => if !is_file(h, "${parent(t.path)}/chat.capnp") || !local_folder(h, "${parent(t.path)}/disk") { fail Stop { why: "unrecognized bundle" } }
+        "scratchcache" => { let p = parent(parent(t.path)); if there("$p/SingletonLock")? || there("$p/SingletonSocket")? { fail Stop { why: "in use" } } }
+        "frames" => {
+            let list = names(t.path)?
+            if info("${t.path}/.room-disposable-frames")?.size != 0 || list.len() < 61 || !list.all({ n => n == ".room-disposable-frames" || frame(n) }) { fail Stop { why: "mixed frame folder" } }
+        }
+        "diffusion" => if s.running.contains("/DiffusionBee.app/") { fail Stop { why: "in use" } }
+        _ => {}
+    }
+}
+/// The model is byte for byte the published one, and the publisher still offers it.
+fn replaceable(id: str, path: str) needs { Mac } fails { Stop } {
+    let list = if id == "whisper" { whisper() } else { diffusion() }
+    let .Some(m) = list.find_index({ m => m.name == leaf(path) }) else { fail Stop { why: "unknown model" } }
+    let hash = std.crypto.Sha256.new()
+    let total: u64 = 0
+    if id == "whisper" { feed(path, mut hash)?; total = info(path)?.size } else {
+        let files = names(path)?
+        files.sort()
+        if files.len() != 1151 || sha256("$path/done")? != sha256("$path/temb_coefficients_fp32.bin")? { fail Stop { why: "unexpected model layout" } }
+        for f in files { if f != "done" { feed("$path/$f", mut hash)?; total += info("$path/$f")?.size } }
+    }
+    if std.enc.hex_32(hash.finish()) != list[m].sha { fail Stop { why: "custom model" } }
+    let offered: u64 = 0
+    let said = tool("/usr/bin/curl", ["-sfIL", "--max-time", "10", list[m].url.clone()], 15)?
+    for line in said.lines() {
+        let l = std.text.ascii_lower_str(line)
+        if l.starts_with("content-length:") { offered = std.num.parse_u64(l[15..l.len()].trim()) ?? 0 }
+    }
+    if offered != total { fail Stop { why: "the download is no longer offered" } }
+}
+
+fn same_tree(a: Tree, b: Tree) -> bool {
+    if a.parts.len() != b.parts.len() { return false }
+    for i in 0..a.parts.len() {
+        let x = a.parts[i].info
+        let y = b.parts[i].info
+        if a.parts[i].rel != b.parts[i].rel || x.mode != y.mode { return false }
+        // The rename changes the top item's own ctime and nothing else.
+        if i == 0 { if x.ino != y.ino || x.dev != y.dev || x.size != y.size || x.modified != y.modified { return false } } else if x.identity() != y.identity() { return false }
+    }
+    true
+}
+fn remove(h: Home, c: Config, id: str, t: Target, hours: u64, goal: u64, before: Tree) needs { Mac } fails { Stop } {
+    let s = look_around(h, c, hours)?
+    verify(h, id, t, s)?
+    let model = id == "whisper" || id == "diffusion"
+    if model { replaceable(id, t.path)? }
+    let live = read_config(h)?
+    if live.automatic(id).is_none() || !wanted(h, goal) { fail Stop { why: "no longer needed" } }
+    let aside = "${parent(t.path)}/.room-clean-${new_id()?}"
+    move_exclusive(t.path, aside)?
+    let why = try {
+        // Checking a model's hash reads it, so its age was settled before that.
+        let after = walk(h, aside, if model { 0x7fff_ffff_ffff_ffff } else { s.cutoff }, if id == "temp" { .Moved } else { .Cache }, s.marked)?
+        if !same_tree(before, after) || there(t.path)? || !wanted(h, goal) || open_paths()?.contains(aside) { fail Stop { why: "changed" } }
+        remove_listed(aside, after.parts)?
+        ""
+    } catch { Stop { why } => why }
+    if !why.is_empty() { if there(aside)? { move_exclusive(aside, t.path)? }; fail Stop { why } }
+}
+
+/// Runs one rule. With `apply` false it only counts what would qualify.
+fn clean(h: Home, c: Config, r: Rule, goal: u64, apply: bool, mut n: Now) -> Report needs { Mac } {
+    let out = Report { id: r.id.clone(), at: now_ms(), applied: apply, hours: r.hours }
+    let over = overage(h, c, r.id)
+    if over == Option.Some(0) { out.note = "Within budget"; return out }
+    let problem = try {
+        block_downloads()?
+        let shots = snapshots()?
+        let s = look_around(h, c, r.hours)?
+        // One answer covers every cache in the same browser profile.
+        let site = ""
+        let verdict = ""
+        for t in targets(h, r.id, s)? {
+            if r.id == "browser" && t.site == site && !verdict.is_empty() { out.why.push(verdict.clone()); out.kept += 1; continue() }
+            site = t.site.clone()
+            verdict = ""
+            if out.items >= r.batch || (over is .Some(n) && out.bytes >= n) || (apply && !wanted(h, goal)) { break }
+            let freed: Option<u64> = try {
+                let tree = if r.id == "checkouts" {
+                    spare_checkout(h, t.path, h.expand(c.repo ?? ""), c.remade, s)?
+                    Tree { parts: [], bytes: 0, private: size_up(t.path, now() + HOUR).own }
+                } else {
+                    verify(h, r.id, t, s)?
+                    walk(h, t.path, s.cutoff, if r.id == "temp" { .Temp } else { .Cache }, s.marked)?
+                }
+                if tree.private == 0 { fail Stop { why: "nothing to free" } }
+                if apply {
+                    if snapshots()? != shots { fail Stop { why: "disk snapshots changed" } }
+                    n.id = "delete-${r.id}-${out.items}"
+                    n.name = h.short(t.path)
+                    n.folder = budget_name(c, r.id)
+                    n.bytes = tree.private
+                    stage(h, mut n, "Deleting")?
+                    if r.id == "checkouts" { remove_checkout(h, c, t.path, r.hours, goal)? } else { remove(h, c, r.id, t, r.hours, goal, tree)? }
+                }
+                .Some(tree.private)
+            } catch { Stop { why } => { if why != "nothing to free" { verdict = why.clone() }; out.why.push(why); Option.None } }
+            if freed is .Some(n) { out.items += 1; out.bytes += n } else { out.kept += 1 }
+        }
+        ""
+    } catch { Stop { why } => why }
+    if !problem.is_empty() { out.note = problem }
+    clear_file(mut n)
+    if apply && out.items > 0 { note_space(h, r.id, out.items, out.bytes) }
+    out
+}
+/// "12 recent, 3 in use", most common first.
+fn Report.reasons(r: Report) -> str {
+    let seen: Vec<(str, u64)> = []
+    for w in r.why { if seen.find_index({ x => x.0 == w }) is .Some(i) { seen[i].1 += 1 } else { seen.push((w.clone(), 1)) } }
+    seen.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => b.1.cmp(a.1) })
+    std.text.join(["${x.1} ${x.0}" for x in seen], ", ")
+}
+fn reports(h: Home) -> Vec<Report> needs { std.sys.Fs } { load<Vec<Report>>(h.file("reports.json")) ?? [] }
+/// The watched folder a rule works in, so the window can show where something was deleted.
+fn budget_name(c: Config, id: str) -> str {
+    let group = if job(id) is .Some(j) { j.group.clone() } else { "" }
+    for w in c.folders { if !group.is_empty() && w.group == Option.Some(group.clone()) { return w.name.clone() } }
+    rule_title(id)
+}
+fn clean_all(h: Home, c: Config, goal: u64, apply: bool, mut n: Now) -> Vec<Report> needs { Mac } {
+    let out: Vec<Report> = []
+    let before = reports(h)
+    for r in c.rules {
+        if archives(r.id) || (apply && (r.mode != "automatic" || !wanted(h, goal))) { continue() }
+        // A rule that found nothing looks again after an hour. Nothing gets old enough any faster.
+        let rested = false
+        if apply { for old in before { if old.id == r.id && old.items == 0 && old.at + 3_600_000 > now_ms() && old.hours == r.hours { out.push(Report { id: old.id.clone(), kept: old.kept, note: old.note.clone(), why: [w.clone() for w in old.why], at: old.at, applied: true, hours: old.hours }); rested = true } } }
+        if rested { continue() }
+        if apply { try { tell(h, mut n, "working", "Checking ${rule_title(r.id)}")? } catch { Stop { why } => { let _ = why } } }
+        out.push(clean(h, c, r, goal, apply, mut n))
+    }
+    if apply { try { save(h.file("reports.json"), std.json.encode(out))? } catch { Stop { why } => { let _ = why } } }
+    out
+}
